@@ -192,6 +192,16 @@ jobs:
             --output "$RUNNER_TEMP/depot.tar.gz"
           echo "60ad4cc174b15459dec7a54d21fb57e1b5111d9cb9d373db6a19bf6395369ba1  $RUNNER_TEMP/depot.tar.gz" | sha256sum --strict -c -
           tar -xzf "$RUNNER_TEMP/depot.tar.gz" -C "$RUNNER_TEMP" bin/depot
-          "$RUNNER_TEMP/bin/depot" ci dispatch --repo "$REPO" --workflow linux-preview.yml \
-            --ref "$TAG" --input "version=$VERSION"
-          echo "Dispatched Depot CI for $TAG" >> "$GITHUB_STEP_SUMMARY"
+          # Depot resolves --ref as a branch unless it is spelled as a tag ref ("not found at ref
+          # refs/heads/<tag>"). Try the tag ref first, then the bare name, then main, which the
+          # release was built from.
+          for ref in "refs/tags/$TAG" "$TAG" main; do
+            if "$RUNNER_TEMP/bin/depot" ci dispatch --repo "$REPO" --workflow linux-preview.yml \
+                 --ref "$ref" --input "version=$VERSION"; then
+              echo "Dispatched Depot CI for $TAG on $ref" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::warning::Depot CI dispatch on $ref failed"
+          done
+          echo "::error::Depot CI could not be dispatched for $TAG"
+          exit 1
