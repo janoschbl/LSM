@@ -1,6 +1,7 @@
 #include "qmp.hpp"
 #include "util.hpp"
 
+#include <set>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
@@ -186,7 +187,8 @@ bool QmpClient::combo(const std::vector<std::string>& qcodes, uint32_t hold_ms) 
     for (auto& q : qcodes) down.emplace_back(q, true);
     for (auto it = qcodes.rbegin(); it != qcodes.rend(); ++it) up.emplace_back(*it, false);
     std::string r;
-    if (!c.cmd(key_event_cmd(down), r)) return false;
+    // If a command fails midway, still try to release, so no key stays down in the guest.
+    if (!c.cmd(key_event_cmd(down), r)) { c.cmd(key_event_cmd(up), r); return false; }
     sleep_ms(hold_ms);
     return c.cmd(key_event_cmd(up), r);
 }
@@ -213,13 +215,43 @@ bool QmpClient::type_text(const std::string& text, uint32_t hold_ms, uint32_t ga
             held = shift;
             sleep_ms(hold_ms);
         }
-        if (!one(q, true)) { if (held) one("shift", false); return false; }
+        if (!one(q, true)) { one(q, false); if (held) one("shift", false); return false; }
         sleep_ms(hold_ms);
-        if (!one(q, false)) { if (held) one("shift", false); return false; }
+        if (!one(q, false)) { one(q, false); if (held) one("shift", false); return false; }
         sleep_ms(gap_ms);
     }
     if (held) one("shift", false);
     return true;
+}
+
+std::vector<std::string> input_commands(const std::vector<std::string>& batch) {
+    // Collapse runs of pointer moves to the last one; keep everything else in order.
+    // QEMU applies one input-send-event as a single report, so a press and release of the
+    // same key or button in one command can cancel out. Start a new command before an
+    // event whose key or button is already in the current one.
+    std::vector<std::string> out;
+    std::string events;
+    std::set<std::string> seen;
+    auto flush = [&] {
+        if (!events.empty()) out.push_back(events);
+        events.clear();
+        seen.clear();
+    };
+    for (size_t i = 0; i < batch.size(); ++i) {
+        const std::string& e = batch[i];
+        if (e[0] == 'M' && i + 1 < batch.size() && batch[i + 1][0] == 'M') continue;
+        if (e[0] == 'E') {
+            // The target is the "button" or the key's "data" value; "down" differs within a pair.
+            size_t at = e.find("\"button\":");
+            if (at == std::string::npos) at = e.find("\"data\":\"");
+            std::string id = at == std::string::npos ? e : e.substr(at);
+            if (!seen.insert(id).second) { flush(); seen.insert(id); }
+        }
+        if (!events.empty()) events += ",";
+        events += e.substr(1);
+    }
+    flush();
+    return out;
 }
 
 QmpSession::QmpSession(std::string own, std::string fallback) : own_(std::move(own)), fallback_(std::move(fallback)) {}

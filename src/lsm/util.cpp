@@ -112,8 +112,20 @@ std::string default_vm() {
     return "lsm-default";
 }
 
+std::string runtime_dir() {
+    // Short, per-login and on tmpfs: unix socket paths top out near 108 bytes, and frame dumps
+    // are written many times a second.
+    std::string base = env("XDG_RUNTIME_DIR");
+    if (base.empty()) base = "/tmp/lsm-" + std::to_string(getuid());
+    std::string d = base + "/lsm";
+    std::error_code ec;
+    fs::create_directories(d, ec);
+    fs::permissions(d, fs::perms::owner_all, ec);
+    return d;
+}
+
 std::string qmp_socket(const std::string& vm, const char* channel) {
-    return vm_dir(vm) + (vm == "wsm-default" ? "/wsm-" : "/lsm-") + channel + ".sock";
+    return runtime_dir() + "/" + vm + "-" + channel + ".sock";
 }
 
 std::string guest_key() { return lsm_root() + "/guest/id_ed25519"; }
@@ -232,7 +244,9 @@ int run(const std::vector<std::string>& argv, std::string* out, int64_t timeout_
 }
 
 static std::vector<std::string> ssh_opts() {
-    return {"-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+    // -F /dev/null and IdentitiesOnly: the guest takes LSM's own key only. The user's ssh config
+    // and agent can offer enough other keys to hit the guest's auth-attempt limit.
+    return {"-F", "/dev/null", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
             "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
             "-o", "ServerAliveCountMax=3"};
 }

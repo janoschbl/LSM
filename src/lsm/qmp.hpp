@@ -47,6 +47,9 @@ private:
     std::mutex mu_;
 };
 
+// Queued input ('M' pointer move, 'E' key or button event, each with its JSON after the tag) as
+// the event lists of input-send-event commands, split so one command never holds two events for the same key or button.
+std::vector<std::string> input_commands(const std::vector<std::string>& batch);
 std::string key_event_cmd(const std::vector<std::pair<std::string, bool>>& events);
 bool read_ppm(const std::string& path, std::vector<uint8_t>& rgb, int& w, int& h);
 

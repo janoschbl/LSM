@@ -25,6 +25,8 @@ std::string reims_ctl_bin();
 // The runtime's VM folder: ~/.local/share/reims-ctl/vms/<vm>.
 std::string vm_dir(const std::string& vm);
 std::string default_vm();
+// Per-login scratch for sockets and frame dumps ($XDG_RUNTIME_DIR/lsm); created on first use.
+std::string runtime_dir();
 std::string qmp_socket(const std::string& vm, const char* channel);
 std::string guest_key();      // the runtime's SSH key (made by setup)
 

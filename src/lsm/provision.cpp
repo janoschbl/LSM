@@ -109,8 +109,7 @@ uint64_t Provisioner::disk_bytes() const {
 }
 
 bool Provisioner::screen(std::vector<uint8_t>& rgb, int& w, int& h) const {
-    fs::create_directories(root_ + "/tmp");
-    return QmpClient(vm_dir_ + "/qmp.sock").screendump(root_ + "/tmp/prov_screen.ppm", rgb, w, h);
+    return QmpClient(vm_dir_ + "/qmp.sock").screendump(runtime_dir() + "/" + vm_ + "-prov-screen.ppm", rgb, w, h);
 }
 
 double Provisioner::lit_fraction() const {
@@ -262,20 +261,31 @@ bool Provisioner::step_install() {
         "[ -n \"$T\" ] && diskutil eraseDisk APFS 'Macintosh HD' GPT $T; fi");
     if (wait_verdict(180) != Verdict::Green) return fail("The disk for macOS couldn't be prepared.");
 
+    // The writable volume, by diskutil's plist ("WritableVolume"). The text field is the fallback
+    // for a Recovery whose plutil can't read the plist.
     const std::string pick_target =
         "V=; for c in '/Volumes/Macintosh HD' /Volumes/MacintoshHD; do "
-        "diskutil info \"$c\" 2>/dev/null | grep -qE '(Volume Read-Only|Read-Only Volume): *No' && V=$c; done; [ -n \"$V\" ]";
+        "W=$(diskutil info -plist \"$c\" 2>/dev/null | plutil -extract WritableVolume raw -o - - 2>/dev/null); "
+        "if [ \"$W\" = true ] || diskutil info \"$c\" 2>/dev/null | grep -qE '(Volume Read-Only|Read-Only Volume): *No'; "
+        "then V=$c; fi; done; [ -n \"$V\" ]";
     guest_shell(pick_target);
     if (wait_verdict(60) != Verdict::Green) return fail("The prepared disk wasn't available to the installer.");
 
     say("Copying the installer (a few minutes)");
+    // Re-runnable: the existing disk is kept, an installer app without startosinstall is
+    // installed again, and a SharedSupport.dmg that has to be copied goes to a .part name and is
+    // renamed after a size check against the source, so an interrupted copy is never taken for
+    // a finished one.
     guest_shell(pick_target + " && A=$(ls -d \"$V\"/Applications/Install\\ macOS*.app 2>/dev/null | head -1); "
-                "if [ -z \"$A\" ]; then L=\"${V}Applications\"; mkdir -p \"$V/Applications\"; ln -sfn \"$V/Applications\" \"$L\"; "
+                "if [ -z \"$A\" ] || [ ! -x \"$A/Contents/Resources/startosinstall\" ]; then L=\"${V}Applications\"; "
+                "mkdir -p \"$V/Applications\"; ln -sfn \"$V/Applications\" \"$L\"; "
                 "CM_BUILD=CM_BUILD installer -pkg /Volumes/Installer/InstallAssistant.pkg -target \"$V\"; rm -f \"$L\"; "
                 "A=$(ls -d \"$V\"/Applications/Install\\ macOS*.app | head -1); fi; "
-                "[ -f \"$A/Contents/SharedSupport/SharedSupport.dmg\" ] || { mkdir -p \"$A/Contents/SharedSupport\"; "
-                "cp /Volumes/Installer/InstallAssistant.pkg \"$A/Contents/SharedSupport/SharedSupport.dmg\"; }; "
-                "chmod -R 755 \"$A\" && [ -x \"$A/Contents/Resources/startosinstall\" ]");
+                "S=/Volumes/Installer/InstallAssistant.pkg; D=\"$A/Contents/SharedSupport/SharedSupport.dmg\"; "
+                "if [ ! -f \"$D\" ]; then N=$(stat -f %z \"$S\") && [ -n \"$N\" ] && [ \"$N\" -gt 0 ] && "
+                "mkdir -p \"$A/Contents/SharedSupport\" && rm -f \"$D.part\" && cp \"$S\" \"$D.part\" && "
+                "[ \"$(stat -f %z \"$D.part\")\" = \"$N\" ] && mv \"$D.part\" \"$D\"; fi; "
+                "[ -f \"$D\" ] && chmod -R 755 \"$A\" && [ -x \"$A/Contents/Resources/startosinstall\" ]");
     if (wait_verdict(1800) != Verdict::Green) return fail("The macOS installer couldn't be copied to the disk.");
 
     // Apple's license was accepted by the user when they ran `lsm setup --accept-license`.

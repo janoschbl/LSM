@@ -123,7 +123,8 @@ for svc in com.apple.photoanalysisd com.apple.mediaanalysisd com.apple.photolibr
            com.apple.intelligenceplatformd com.apple.generativeexperiencesd com.apple.spotlightknowledged; do
     defaults write "$D/private/var/db/com.apple.xpc.launchd/disabled.$UID_.plist" "$svc" -bool true
 done
-for svc in com.apple.backupd-helper com.apple.backupd com.apple.mds com.apple.metadata.mds.spindump \
+# com.apple.mds stays enabled: switching it off is linked to a first login that never finishes.
+for svc in com.apple.backupd-helper com.apple.backupd com.apple.metadata.mds.spindump \
            com.apple.softwareupdated com.apple.mobile.softwareupdated com.apple.analyticsd \
            com.apple.ReportCrash.Root com.apple.diagnosticd.osactivity; do
     defaults write "$OVR" "$svc" -bool true

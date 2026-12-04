@@ -642,7 +642,7 @@ void Streamer::vnc_loop() {
 
 void Streamer::capture_loop() {
     QmpSession qmp(qmp_socket(vm_, "cap"), vm_dir_ + "/qmp.sock");
-    const std::string ppm = root_ + "/tmp/stream.ppm";
+    const std::string ppm = runtime_dir() + "/" + vm_ + "-stream.ppm";
     std::vector<uint8_t> shot;
     std::map<uint32_t, std::vector<uint8_t>> prev, clean;
     std::map<uint32_t, std::tuple<int, int, int, int>> prev_geom;
@@ -850,16 +850,10 @@ void Streamer::input_loop() {
             batch.swap(in_q_);
         }
         if (batch.empty()) continue;
-        // Collapse runs of pointer moves to the last one; keep everything else in order.
-        std::string events;
-        for (size_t i = 0; i < batch.size(); ++i) {
-            const std::string& e = batch[i];
-            if (e[0] == 'M' && i + 1 < batch.size() && batch[i + 1][0] == 'M') continue;
-            if (!events.empty()) events += ",";
-            events += e.substr(1);
+        for (const std::string& events : input_commands(std::vector<std::string>(batch.begin(), batch.end()))) {
+            std::string r;
+            qmp.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[" + events + "]}}", r, 1000);
         }
-        std::string r;
-        qmp.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[" + events + "]}}", r, 1000);
     }
 }
 
