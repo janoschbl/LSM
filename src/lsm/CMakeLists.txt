@@ -32,13 +32,17 @@ add_library(lsm-session STATIC
 )
 target_compile_options(lsm-session PRIVATE -Wall -Wextra)
 target_link_libraries(lsm-session PUBLIC lsmcore lsm-capture-frame)
+add_library(lsm-computer-use STATIC computer_use.cpp)
+target_compile_options(lsm-computer-use PRIVATE -Wall -Wextra)
+target_include_directories(lsm-computer-use PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(lsm-computer-use PUBLIC lsmcore SDL3::SDL3)
 
 add_executable(lsm
     main.cpp
     sdl_presenter.cpp
 )
 target_compile_options(lsm PRIVATE -Wall -Wextra)
-target_link_libraries(lsm PRIVATE lsm-session SDL3::SDL3)
+target_link_libraries(lsm PRIVATE lsm-session SDL3::SDL3 lsm-computer-use)
 
 install(TARGETS lsm RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(PROGRAMS lsm-prepare.sh DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm)

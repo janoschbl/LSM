@@ -1,6 +1,8 @@
 #include "qmp.hpp"
 #include "util.hpp"
 
+#include <cmath>
+#include <cstdlib>
 #include <set>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -138,6 +140,29 @@ bool read_ppm(const std::string& path, std::vector<uint8_t>& rgb, int& w, int& h
     f.read(reinterpret_cast<char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
     return static_cast<size_t>(f.gcount()) == rgb.size();
 }
+std::string abs_move_cmd(int ax, int ay) {
+    return "{\"execute\":\"input-send-event\",\"arguments\":{\"events\":["
+           "{\"type\":\"abs\",\"data\":{\"axis\":\"x\",\"value\":" + std::to_string(ax) + "}},"
+           "{\"type\":\"abs\",\"data\":{\"axis\":\"y\",\"value\":" + std::to_string(ay) + "}}]}}";
+}
+
+std::string btn_cmd(const std::string& button, bool down) {
+    return "{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"btn\",\"data\":{\"down\":"
+           + std::string(down ? "true" : "false") + ",\"button\":\"" + button + "\"}}]}}";
+}
+
+std::string wheel_cmd(bool up) {
+    return btn_cmd(up ? "wheel-up" : "wheel-down", true);
+}
+
+std::vector<std::pair<int, int>> drag_path(int ax1, int ay1, int ax2, int ay2, int steps) {
+    if (steps < 1) steps = 1;
+    std::vector<std::pair<int, int>> path;
+    path.reserve(static_cast<size_t>(steps) + 1);
+    for (int i = 0; i <= steps; ++i)
+        path.emplace_back(ax1 + (ax2 - ax1) * i / steps, ay1 + (ay2 - ay1) * i / steps);
+    return path;
+}
 
 bool QmpClient::execute(const std::string& json_cmd, std::string& response, uint32_t timeout_ms) const {
     Conn c;
@@ -170,6 +195,67 @@ bool QmpClient::click(int ax, int ay, const std::string& button) const {
     c.cmd("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"btn\",\"data\":{\"down\":true,\"button\":\"" + button + "\"}}]}}", r);
     sleep_ms(40);
     return c.cmd("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"btn\",\"data\":{\"down\":false,\"button\":\"" + button + "\"}}]}}", r);
+}
+int QmpClient::px_to_qmp(int px, int screen_px) {
+    // QEMU's absolute axes run from 0 to 32767 over the guest's screen.
+    const int denom = screen_px > 1 ? screen_px - 1 : 1;
+    const double v = std::round(static_cast<double>(px) * 32767.0 / static_cast<double>(denom));
+    if (v <= 0) return 0;
+    if (v >= 32767) return 32767;
+    return static_cast<int>(v);
+}
+
+bool QmpClient::move(int ax, int ay) const {
+    std::string r;
+    return execute(abs_move_cmd(ax, ay), r, 1500);
+}
+
+bool QmpClient::double_click(int ax, int ay, const std::string& button) const {
+    Conn c;
+    if (!c.open(path_, 1500)) return false;
+    std::string r;
+    if (!c.cmd(abs_move_cmd(ax, ay), r)) return false;
+    for (int i = 0; i < 2; ++i) {
+        if (!c.cmd(btn_cmd(button, true), r)) return false;
+        sleep_ms(40);
+        if (!c.cmd(btn_cmd(button, false), r)) return false;
+        if (i == 0) sleep_ms(80);   // the gap between the two clicks
+    }
+    return true;
+}
+
+bool QmpClient::drag(int ax1, int ay1, int ax2, int ay2, const std::string& button, int steps) const {
+    Conn c;
+    if (!c.open(path_, 2000)) return false;
+    std::string r;
+    const std::vector<std::pair<int, int>> path = drag_path(ax1, ay1, ax2, ay2, steps);
+    if (!c.cmd(abs_move_cmd(path.front().first, path.front().second), r)) return false;
+    if (!c.cmd(btn_cmd(button, true), r)) return false;
+    for (size_t i = 1; i < path.size(); ++i) {
+        if (!c.cmd(abs_move_cmd(path[i].first, path[i].second), r)) {
+            c.cmd(btn_cmd(button, false), r);   // a failed drag must not leave the button down
+            return false;
+        }
+        sleep_ms(8);
+    }
+    return c.cmd(btn_cmd(button, false), r);
+}
+
+bool QmpClient::scroll(int abs_x_32k, int abs_y_32k, int delta) const {
+    if (delta == 0) return true;
+    Conn c;
+    if (!c.open(path_, 1500)) return false;
+    std::string r;
+    if (!c.cmd(abs_move_cmd(abs_x_32k, abs_y_32k), r)) return false;
+    const std::string button = delta > 0 ? "wheel-up" : "wheel-down";
+    int ticks = (std::abs(delta) + 2) / 3;   // a wheel step scrolls three lines
+    if (ticks < 1) ticks = 1;
+    for (int i = 0; i < ticks; ++i) {
+        if (!c.cmd(btn_cmd(button, true), r)) return false;
+        if (!c.cmd(btn_cmd(button, false), r)) return false;
+        sleep_ms(20);
+    }
+    return true;
 }
 
 bool QmpClient::key_events(bool down, const std::vector<std::string>& qcodes) const {

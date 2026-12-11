@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace lsm::lnx {
@@ -16,6 +17,11 @@ public:
     // Screen as RGB (3 bytes per pixel), through a PPM screendump into tmp_ppm.
     bool screendump(const std::string& tmp_ppm, std::vector<uint8_t>& rgb, int& w, int& h) const;
     bool click(int abs_x_32k, int abs_y_32k, const std::string& button = "left") const;
+    bool move(int abs_x_32k, int abs_y_32k) const;
+    bool double_click(int abs_x_32k, int abs_y_32k, const std::string& button = "left") const;
+    bool drag(int ax1, int ay1, int ax2, int ay2, const std::string& button = "left", int steps = 12) const;
+    bool scroll(int abs_x_32k, int abs_y_32k, int delta) const;
+    static int px_to_qmp(int px, int screen_px);
     bool key(const std::string& qcode) const { return combo({qcode}, 30); }
     bool combo(const std::vector<std::string>& qcodes, uint32_t hold_ms = 30) const;
     bool key_events(bool down, const std::vector<std::string>& qcodes) const;
@@ -51,6 +57,11 @@ private:
 // the event lists of input-send-event commands, split so one command never holds two events for the same key or button.
 std::vector<std::string> input_commands(const std::vector<std::string>& batch);
 std::string key_event_cmd(const std::vector<std::pair<std::string, bool>>& events);
+std::string abs_move_cmd(int ax, int ay);
+std::string btn_cmd(const std::string& button, bool down);
+std::string wheel_cmd(bool up);
+// The pointer positions a drag passes through: the start, then `steps` moves to the end.
+std::vector<std::pair<int, int>> drag_path(int ax1, int ay1, int ax2, int ay2, int steps);
 bool read_ppm(const std::string& path, std::vector<uint8_t>& rgb, int& w, int& h);
 
 } // namespace lsm::lnx

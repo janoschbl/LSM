@@ -11,6 +11,7 @@
 //   lsm shell [command]            a shell (or one command) inside the runtime
 //   lsm stop                       shuts the runtime down
 #include "desktop.hpp"
+#include "computer_use.hpp"
 #include "library.hpp"
 #include "provision.hpp"
 #include "setup_status.hpp"
@@ -574,6 +575,13 @@ void usage() {
         "  lsm desktop <bundle> [name]    add a launcher entry for a Mac app (--remove takes it away)\n"
         "  lsm-launcher                   the LSM app: all of the above in a window\n"
         "  lsm shell [command]            shell (or one command) inside the runtime\n"
+        "  lsm screenshot <file.png>      the runtime's screen as a PNG (--json for agents)\n"
+        "  lsm move <x> <y>               move the pointer in the runtime\n"
+        "  lsm click <x> <y>              click in the runtime (--double, --button right)\n"
+        "  lsm drag <x1> <y1> <x2> <y2>   drag in the runtime\n"
+        "  lsm scroll <x> <y> <delta>     scroll in the runtime (up is positive)\n"
+        "  lsm key <qcode> [qcode ...]    press a key or a chord (lsm key meta_l v)\n"
+        "  lsm type <text>                type text into the runtime\n"
         "  lsm stop                       shut the runtime down\n"
         "  lsm config [key [value]]       show or change a setting\n"
         "  lsm --version                  print the version\n\n"
@@ -648,6 +656,9 @@ int main(int argc, char** argv) {
         return install_capture_helper(kSshPort);
     }
     if (cmd == "open" && rest.size() == 1) return cmd_open(rest[0]);
+    if (cmd == "screenshot" || cmd == "move" || cmd == "click" || cmd == "drag" || cmd == "scroll" ||
+        cmd == "key" || cmd == "type")
+        return computer_use_command(cmd, rest);
     if (cmd == "install" && rest.size() == 1) return cmd_install(rest[0]);
     if (cmd == "desktop") return cmd_desktop(rest);
     if (cmd == "apps") return cmd_apps(rest);
