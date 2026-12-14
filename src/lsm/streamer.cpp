@@ -594,12 +594,29 @@ void Streamer::apply_window_list(const std::string& list) {
             seen[g.wid] = g;
             order.push_back(g.wid);
         }
-        // Anchor transient popovers to the app's front window or modal panel.
+        // Anchor transient popovers and in-window Chromium status strips to the app's front window.
         if (mode_ == CaptureMode::DesktopCrop) for (auto& [wid, g] : seen) {
-            if (g.is_toplevel()) continue;
+            if (g.is_toplevel()) {
+                if (g.h <= 48 && g.title.empty()) {
+                    for (const auto& [w2, p] : seen) {
+                        if (w2 != wid && p.is_toplevel() && p.pid == g.pid && p.z < g.z &&
+                            p.h > 120 && contains_window(p, g)) {
+                            g.parent = w2;
+                            g.embedded = true;
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
             int best = -1;
-            for (auto& [w2, p] : seen)
-                if (p.is_toplevel() && p.pid == g.pid && p.z > best) { best = p.z; g.parent = w2; }
+            const Win* best_p = nullptr;
+            for (const auto& [w2, p] : seen)
+                if (p.is_toplevel() && p.pid == g.pid && p.z > best) { best = p.z; best_p = &p; }
+            if (best_p) {
+                g.parent = best_p->wid;
+                if (contains_window(*best_p, g) && g.z > best_p->z) g.embedded = true;
+            }
         }
     }
 
@@ -693,6 +710,20 @@ void Streamer::arrange(uint32_t wid, int x, int y, int w, int h) {
         ar_q_[wid] = Rect{x, y, w, h};
     }
     ar_cv_.notify_one();
+}
+
+bool Streamer::resize_floating(uint32_t wid, int w, int h) {
+    Win g;
+    if (!lookup(wid, g) || g.layer != 0 || g.w < 200 || g.h < 200) return false;
+    if (std::abs(g.w - w) <= 6 && std::abs(g.h - h) <= 6) return false;
+    int sw, sh;
+    { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; }
+    const int tw = std::clamp(w, 200, sw);
+    const int th = std::clamp(h, 200, std::max(200, sh - kMenuBarPt));
+    const int tx = std::clamp(g.x, 0, std::max(0, sw - tw));
+    const int ty = std::clamp(g.y, kMenuBarPt, std::max(kMenuBarPt, sh - th));
+    arrange(wid, tx, ty, tw, th);
+    return true;
 }
 
 // macOS ignores short corner drags now and then (12 pt toward a screen edge, say). Swinging 40 pt
@@ -1415,7 +1446,7 @@ void Streamer::close_window(uint32_t wid) {
 
 Streamer::Hit Streamer::hit_test(uint32_t wid, int x, int y) {
     Win g;
-    if (!lookup(wid, g) || !g.is_toplevel() || g.is_setup_assistant()) return Hit::Content;
+    if (!lookup(wid, g) || !g.normal() || g.is_setup_assistant()) return Hit::Content;
     if (g.independent && g.buttons.size() == 3) {
         // LSM's own traffic lights, where macOS has them (see GuestWindow::buttons).
         static constexpr Hit kinds[3] = {Hit::Close, Hit::Minimize, Hit::Zoom};

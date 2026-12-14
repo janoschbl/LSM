@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace lsm::lnx {
@@ -58,6 +59,9 @@ public:
     bool send(const std::string& line);
     bool line(std::string& out, const std::atomic<bool>& running, int timeout, size_t max_size);
     bool payload(std::string& out, size_t size, const std::atomic<bool>& running, int timeout);
+    // Zero-copy view into the internal receive buffer; caller must call consume(size) after decoding.
+    bool payload_view(std::string_view& out, size_t size, const std::atomic<bool>& running, int timeout);
+    void consume(size_t size);
 
 private:
     bool connect_vsock(int port, const std::string& hello, const std::atomic<bool>& running, std::string& reply);

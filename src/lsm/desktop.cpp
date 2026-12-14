@@ -248,7 +248,7 @@ bool write_hypr(const HostDesktop& d, std::string& err) {
         if (!write_file(main_cfg, user + hook)) { err = "couldn't add LSM's file to " + main_cfg; return false; }
         changed = true;
     }
-    if (changed && std::getenv("HYPRLAND_INSTANCE_SIGNATURE") && on_path("hyprctl")) run({"hyprctl", "reload"}, nullptr, 10000);
+    if (changed && !hyprland_signature().empty() && on_path("hyprctl")) run({"hyprctl", "reload"}, nullptr, 10000);
     return true;
 }
 
@@ -273,7 +273,7 @@ bool write_autostart(const HostDesktop& d, std::string& err) {
 // Super+Alt+Space; older Omarchy: "Launch apps" on Super+Space).
 std::string hypr_launcher_keys() {
     std::string out;
-    if (!std::getenv("HYPRLAND_INSTANCE_SIGNATURE") || !on_path("hyprctl") || run({"hyprctl", "binds", "-j"}, &out, 5000) != 0) return {};
+    if (hyprland_signature().empty() || !on_path("hyprctl") || run({"hyprctl", "binds", "-j"}, &out, 5000) != 0) return {};
     static const std::regex obj("\\{[^{}]*\\}"), mm("\"modmask\":\\s*(\\d+)"), k("\"key\":\\s*\"([^\"]+)\""),
         desc("\"description\":\\s*\"([^\"]*)\"");
     for (auto it = std::sregex_iterator(out.begin(), out.end(), obj); it != std::sregex_iterator(); ++it) {
@@ -345,7 +345,7 @@ HostDesktop detect_desktop() {
     std::set<std::string> tokens;
     std::istringstream ts(lower(d.desktop));
     for (std::string t; std::getline(ts, t, ':');) tokens.insert(t);
-    const bool hypr = tokens.count("hyprland") || std::getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    const bool hypr = tokens.count("hyprland") || !hyprland_signature().empty();
     if (hypr) {
         d.kind = (d.distro_id == "omarchy" || fs::exists("/usr/share/omarchy") || fs::exists(data_home() + "/omarchy"))
                      ? DesktopKind::Omarchy : DesktopKind::Hyprland;
