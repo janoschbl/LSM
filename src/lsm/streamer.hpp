@@ -120,6 +120,9 @@ public:
 
     bool launch_app(const std::string& bundle_or_path, std::string& err);
     void set_guest_clipboard(const std::string& text);
+    void set_idle_pause_secs(int secs);
+    bool wake_vm();
+    bool paused() const { return vm_paused_.load(); }
     // Runs a command in the runtime (as wsm) over a fresh SSH connection.
     int guest_exec(const std::string& command, std::string* out = nullptr, int64_t timeout_ms = 60000) const;
     // Fast path: the persistent shell session.
@@ -165,6 +168,7 @@ private:
     void capture_loop();
     void vnc_loop();
     void input_loop();
+    void idle_loop();
     void apply_window_list(const std::string& list);
     void arrange_loop();
     void drag(int x0, int y0, int x1, int y1);
@@ -191,7 +195,12 @@ private:
     const CaptureMode mode_;
     std::vector<std::string> startup_apps_;
 
-    std::atomic<bool> running_{false}, watching_{false}, vnc_live_{false};
+    std::atomic<bool> running_{false}, capture_active_{false}, watching_{false}, vnc_live_{false};
+    std::atomic<bool> vm_paused_{false};
+    std::atomic<int> idle_pause_secs_{0};
+    std::atomic<int64_t> last_visible_ms_{0};
+    std::mutex pause_mu_;
+    std::condition_variable pause_cv_;
     std::atomic<bool> opening_apps_{false};
     std::atomic<int64_t> last_input_ms_{0}, stack_changed_ms_{0};
     std::atomic<double> scale_{1.0};
@@ -239,7 +248,10 @@ private:
     std::map<uint32_t, int64_t> uncovered_ms_; // tiling: last raise per window
     std::atomic<bool> arranging_{false};      // a corner drag is running: host pointer input waits
 
-    std::thread watch_t_, capture_t_, vnc_t_, input_t_, arrange_t_, profile_t_;
+    std::thread watch_t_, capture_t_, vnc_t_, input_t_, arrange_t_, profile_t_, idle_t_;
 };
+
+bool should_idle_pause(int idle_pause_secs, bool vm_paused, bool watching, bool opening_apps,
+                       size_t visible_windows, int64_t now_ms, int64_t last_visible_ms);
 
 } // namespace lsm::lnx

@@ -26,7 +26,7 @@ std::string setting(const std::string& key);
 bool set_setting(const std::string& key, const std::string& value);   // empty value: remove
 // Experimental: window-mode = tiled hands window sizes to the compositor (Hyprland tiling).
 bool tiling_enabled();
-// reims-ctl's binary: $REIMS_CTL, else ~/.cargo/bin/reims-ctl, else reims-ctl on PATH.
+// reims-ctl's binary: $REIMS_CTL, else ~/.local/bin/reims-ctl, ~/.cargo/bin/reims-ctl, or PATH.
 std::string reims_ctl_bin();
 // The runtime's VM folder: the one reims-ctl's registry names, else (not made yet) the vm-dir
 // setting for lsm-default, else default_vm_dir().
@@ -43,8 +43,14 @@ std::string running_qmp_socket(const std::string& vm, const char* channel);
 std::string guest_key();      // the runtime's SSH key (made by setup)
 // The folder holding lsm-guest/ (the scripts that run inside macOS).
 std::string guest_scripts_dir();
-// lsm-prepare.sh, which installs Reims. Empty when it isn't next to LSM.
+// lsm-prepare.sh, which installs or upgrades Reims. Empty when it isn't next to LSM.
 std::string prepare_script();
+// lsm-vsock-sftp helper for high-speed AF_VSOCK sshfs mounts; empty if unavailable.
+std::string vsock_sftp_helper();
+// Guest AF_VSOCK CID parsed from vm.toml (0 if vsock is not configured).
+uint32_t vm_vsock_cid(const std::string& vm);
+// Builds the optimal sshfs argv (AF_VSOCK direct SFTP when available, else SLIRP TCP fallback).
+std::vector<std::string> sshfs_mount_argv(const std::string& vm, const std::string& target, int ssh_port = 2222);
 // The running binary's folder (/proc/self/exe's parent).
 std::string self_dir();
 

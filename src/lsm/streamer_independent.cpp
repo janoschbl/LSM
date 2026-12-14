@@ -24,6 +24,12 @@ std::string button_event(const std::string& button, bool down) {
 constexpr const char* kButtons[] = {"left", "right", "middle"};
 }
 
+bool should_idle_pause(int idle_pause_secs, bool vm_paused, bool watching, bool opening_apps,
+                       size_t visible_windows, int64_t now_ms, int64_t last_visible_ms) {
+    if (idle_pause_secs <= 0 || vm_paused || !watching || opening_apps || visible_windows > 0) return false;
+    return now_ms - last_visible_ms >= int64_t(idle_pause_secs) * 1000;
+}
+
 std::string Streamer::capture_error() const {
     std::lock_guard lock(mu_);
     return capture_error_;
@@ -46,17 +52,22 @@ void Streamer::independent_watch() {
     const int newest = env("PROTOCOL") == "1" ? 1 : 2;
     int version = newest;
     while (running()) {
+        if (vm_paused_.load()) {
+            std::unique_lock lk(pause_mu_);
+            pause_cv_.wait(lk, [&] { return !vm_paused_.load() || !running(); });
+            continue;
+        }
         CaptureConnection video;
         std::string line, error;
         bool rejected = false;
-        if (video.connect(ssh_port_, true, version, running_, line) && line == "H 1") {
+        if (video.connect(ssh_port_, true, version, capture_active_, line) && line == "H 1") {
             protocol_.store(version);
             watching_.store(true);
             capture_status(std::string(version >= 2 ? "independent window capture connected" :
                                                       "independent window capture connected (older LSMCapture: run lsm capture-setup)") +
                            (video.over_vsock() ? " over vsock" : " over SSH"));
             after_connect();
-            while (running() && video.line(line, running_, 5000, 2'000'000)) {
+            while (capture_active_.load() && video.line(line, capture_active_, 5000, 2'000'000)) {
                 if (line == "K") continue;
                 if (line.starts_with("S ")) {
                     int w = 0, h = 0;
@@ -84,7 +95,7 @@ void Streamer::independent_watch() {
                     CaptureFrame header;
                     std::string bytes;
                     std::vector<uint8_t> pixels;
-                    if (!header.parse(line) || !video.payload(bytes, header.size, running_, 5000) ||
+                    if (!header.parse(line) || !video.payload(bytes, header.size, capture_active_, 5000) ||
                         !header.decode(bytes, pixels)) {
                         error = "invalid independent frame; reconnecting";
                         break;
@@ -107,8 +118,8 @@ void Streamer::independent_watch() {
                     std::string bytes;
                     for (int i = 0; i < frame.count && error.empty(); ++i) {
                         CaptureRegion region;
-                        if (!video.line(line, running_, 5000, 256) || !region.parse(line, frame.w, frame.h) ||
-                            !video.payload(bytes, region.size, running_, 5000)) {
+                        if (!video.line(line, capture_active_, 5000, 256) || !region.parse(line, frame.w, frame.h) ||
+                            !video.payload(bytes, region.size, capture_active_, 5000)) {
                             error = "invalid region; reconnecting";
                             break;
                         }
@@ -140,6 +151,12 @@ void Streamer::independent_watch() {
             protocol_.store(0);
             focus_.store(0);
             apply_window_list(kDisconnected);
+            if (vm_paused_.load()) {
+                capture_status("macOS VM paused while idle");
+                continue;
+            }
+        } else if (vm_paused_.load()) {
+            continue;
         } else if (line.starts_with("E ")) {
             error = line.substr(2);
             // The previous session's writer may still be shutting down after disconnect.
@@ -150,10 +167,10 @@ void Streamer::independent_watch() {
             continue;
         }
         version = newest;
-        if (running()) {
+        if (running() && !vm_paused_.load()) {
             capture_status(error.empty() ? "LSMCapture is unavailable; retrying independent capture" : error, rejected);
             // Short: while macOS boots, every try fails within milliseconds.
-            for (int i = 0; i < 3 && running(); ++i) sleep_ms(100);
+            for (int i = 0; i < 3 && running() && !vm_paused_.load(); ++i) sleep_ms(100);
         }
     }
 }
@@ -276,11 +293,20 @@ void Streamer::independent_input() {
     };
 
     while (running()) {
+        if (vm_paused_.load()) {
+            relay.reset();
+            keys.clear();
+            buttons.clear();
+            std::unique_lock plk(pause_mu_);
+            pause_cv_.wait(plk, [&] { return !vm_paused_.load() || !running(); });
+            continue;
+        }
         Input event{Input::Release};
         {
             std::unique_lock lock(in_mu_);
-            in_cv_.wait_for(lock, std::chrono::milliseconds(200), [&] { return !target_q_.empty() || !running(); });
+            in_cv_.wait_for(lock, std::chrono::milliseconds(200), [&] { return !target_q_.empty() || !running() || vm_paused_.load(); });
             if (!running()) break;
+            if (vm_paused_.load()) continue;
             if (target_q_.empty()) {
                 if (!watching()) { lock.unlock(); relay.reset(); release(); }
                 continue;

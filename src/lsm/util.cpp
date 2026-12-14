@@ -145,8 +145,8 @@ std::string lsm_root() {
 
 std::string reims_ctl_bin() {
     if (const char* r = std::getenv("REIMS_CTL"); r && *r) return r;
-    std::string c = home() + "/.cargo/bin/reims-ctl";
-    if (fs::exists(c)) return c;
+    for (const std::string& c : {home() + "/.local/bin/reims-ctl", home() + "/.cargo/bin/reims-ctl"})
+        if (fs::exists(c)) return c;
     return "reims-ctl";
 }
 
@@ -263,6 +263,51 @@ std::string prepare_script() {
             if (fs::exists(c)) return fs::weakly_canonical(c).string();
     const std::string src = LSM_SOURCE_DIR "/src/lsm/lsm-prepare.sh";
     return fs::exists(src) ? src : std::string();
+}
+
+std::string vsock_sftp_helper() {
+    if (std::string d = self_dir(); !d.empty())
+        for (auto c : {fs::path(d) / "../share/lsm/lsm-vsock-sftp", fs::path(d) / "lsm-vsock-sftp"})
+            if (fs::exists(c)) return fs::weakly_canonical(c).string();
+    const fs::path user_copy = fs::path(lsm_root()) / "lsm-vsock-sftp";
+    if (fs::exists(user_copy)) return fs::weakly_canonical(user_copy).string();
+    const std::string src = LSM_SOURCE_DIR "/scripts/lsm-vsock-sftp";
+    return fs::exists(src) ? src : std::string();
+}
+
+uint32_t vm_vsock_cid(const std::string& vm) {
+    const std::string toml = read_file(vm_dir(vm) + "/vm.toml");
+    std::smatch m;
+    if (std::regex_search(toml, m, std::regex("guest-cid=([0-9]+)"))) {
+        try {
+            return static_cast<uint32_t>(std::stoul(m[1].str()));
+        } catch (...) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+std::vector<std::string> sshfs_mount_argv(const std::string& vm, const std::string& target, int ssh_port) {
+    const std::string helper = vsock_sftp_helper();
+    const bool force_tcp = env("MOUNT_TRANSPORT") == "tcp";
+    if (!force_tcp && !helper.empty() && fs::exists("/dev/vsock") && vm_vsock_cid(vm) > 0) {
+        return {
+            "sshfs",
+            "-o", "ssh_command=" + helper,
+            "-o", "reconnect,cache=yes,kernel_cache,compression=no",
+            "wsm@127.0.0.1:/Users/wsm", target
+        };
+    }
+    return {
+        "sshfs",
+        "-o", "IdentityFile=" + guest_key(),
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "reconnect,ServerAliveInterval=15,cache=yes,kernel_cache,compression=no",
+        "-p", std::to_string(ssh_port),
+        "wsm@127.0.0.1:/Users/wsm", target
+    };
 }
 
 namespace {

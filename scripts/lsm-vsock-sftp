@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""
+Fast zero-kext AF_VSOCK SFTP transport for `sshfs -o ssh_command=...`.
+
+Authenticates a one-time 256-bit token over LSM's existing ControlMaster SSH
+channel, spawns a one-shot macOS AF_VSOCK listener that verifies the token in
+constant time and immediately `execv("/usr/libexec/sftp-server")` directly on
+the accepted AF_VSOCK socket (zero Python or SSH encryption in the data path).
+
+Falls back transparently to plain `ssh "$@"` if AF_VSOCK is unavailable, no
+guest CID is configured, or `LSM_MOUNT_TRANSPORT=tcp`.
+"""
+import base64
+import os
+import re
+import secrets
+import selectors
+import socket
+import subprocess
+import sys
+
+
+def find_cid() -> int:
+    env_cid = os.environ.get("LSM_VSOCK_CID", "")
+    if env_cid.isdigit():
+        return int(env_cid)
+    vm = os.environ.get("LSM_VM", "lsm-default")
+    data_home = os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
+    toml_path = os.path.join(data_home, "reims-ctl", "vms", vm, "vm.toml")
+    try:
+        txt = open(toml_path, "r", encoding="utf-8", errors="ignore").read()
+        m = re.search(r"guest-cid=(\d+)", txt)
+        if m:
+            return int(m.group(1))
+    except OSError:
+        pass
+    return 0
+
+
+def fallback() -> None:
+    os.execvp("ssh", ["ssh"] + sys.argv[1:])
+
+
+def main() -> None:
+    cid = find_cid()
+    if (
+        not cid
+        or not hasattr(socket, "AF_VSOCK")
+        or not os.path.exists("/dev/vsock")
+        or os.environ.get("LSM_MOUNT_TRANSPORT", "").lower() == "tcp"
+    ):
+        fallback()
+
+    lsm_root = os.environ.get(
+        "LSM_ROOT",
+        os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "lsm"),
+    )
+    key = os.environ.get("LSM_SSH_KEY", os.path.join(lsm_root, "guest", "id_ed25519"))
+    port = os.environ.get("LSM_SSH_PORT", "2222")
+    rt = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "lsm")
+    os.makedirs(rt, exist_ok=True)
+    token = secrets.token_hex(32)
+
+    # macOS guest one-shot authenticated AF_VSOCK -> execv(/usr/libexec/sftp-server)
+    guest_code = r"""
+import ctypes, hmac, os, random, select, signal, struct, sys
+tok = sys.stdin.readline().strip().encode()
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+fd = libc.socket(40, 1, 0)
+if fd < 0: sys.exit(2)
+bound_port = 0
+for _ in range(32):
+    p = random.randint(19600, 29999)
+    addr = struct.pack("<BBHII", 12, 40, 0, p, 0xFFFFFFFF)
+    if libc.bind(fd, addr, 12) == 0:
+        bound_port = p
+        break
+if not bound_port or libc.listen(fd, 1) != 0:
+    os.close(fd); sys.exit(3)
+pid = os.fork()
+if pid > 0:
+    print(f"READY {bound_port}", flush=True)
+    os._exit(0)
+os.setsid()
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+devnull = os.open("/dev/null", os.O_RDWR)
+os.dup2(devnull, 0); os.dup2(devnull, 1); os.dup2(devnull, 2)
+if devnull > 2: os.close(devnull)
+r, _, _ = select.select([fd], [], [], 10.0)
+if not r:
+    os.close(fd); os._exit(4)
+c = libc.accept(fd, None, None)
+os.close(fd)
+if c < 0: os._exit(5)
+buf = b""
+while b"\n" not in buf and len(buf) < 128:
+    r, _, _ = select.select([c], [], [], 5.0)
+    if not r: os.close(c); os._exit(6)
+    ch = os.read(c, 128 - len(buf))
+    if not ch: os.close(c); os._exit(6)
+    buf += ch
+line = buf.split(b"\n", 1)[0]
+if not hmac.compare_digest(line, tok):
+    os.close(c); os._exit(7)
+os.write(c, b"OK\n")
+os.dup2(c, 0); os.dup2(c, 1)
+if c > 1: os.close(c)
+os.execv("/usr/libexec/sftp-server", ["sftp-server"])
+"""
+    b64 = base64.b64encode(guest_code.encode("ascii")).decode("ascii")
+
+    ssh_cmd = [
+        "ssh", "-i", key, "-p", port, "-F", "/dev/null",
+        "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=5",
+        "-o", "ControlMaster=auto", "-o", f"ControlPath={rt}/ssh-%C", "-o", "ControlPersist=600",
+        "wsm@127.0.0.1",
+        f"python3 -c \"import base64;exec(base64.b64decode('{b64}'))\"",
+    ]
+    try:
+        proc = subprocess.run(ssh_cmd, input=(token + "\n").encode("ascii"), capture_output=True, timeout=10)
+    except Exception:
+        fallback()
+        return
+
+    if proc.returncode != 0:
+        fallback()
+    out = proc.stdout.decode("ascii", errors="replace").strip()
+    if not out.startswith("READY "):
+        fallback()
+    try:
+        vport = int(out.split()[1])
+    except ValueError:
+        fallback()
+
+    sock = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(5.0)
+        sock.connect((cid, vport))
+        sock.sendall((token + "\n").encode("ascii"))
+        resp = b""
+        while b"\n" not in resp and len(resp) < 16:
+            ch = sock.recv(16)
+            if not ch:
+                break
+            resp += ch
+        if resp != b"OK\n":
+            sock.close()
+            fallback()
+    except OSError:
+        sock.close()
+        fallback()
+
+    sock.setblocking(False)
+    in_fd = sys.stdin.fileno()
+    out_fd = sys.stdout.fileno()
+    os.set_blocking(in_fd, False)
+    os.set_blocking(out_fd, False)
+    s_fd = sock.fileno()
+
+    sel = selectors.DefaultSelector()
+    in_to_sock = bytearray()
+    sock_to_out = bytearray()
+    in_eof = False
+    sock_eof = False
+    in_shut_wr = False
+    CHUNK = 262144
+    HIGH_WATER = CHUNK * 4
+
+    masks = {in_fd: 0, out_fd: 0, s_fd: 0}
+
+    def set_mask(fd: int, new_mask: int) -> None:
+        old = masks[fd]
+        if new_mask == old:
+            return
+        if old == 0:
+            sel.register(fd, new_mask)
+        elif new_mask == 0:
+            sel.unregister(fd)
+        else:
+            sel.modify(fd, new_mask)
+        masks[fd] = new_mask
+
+    def sync_masks() -> None:
+        set_mask(in_fd, selectors.EVENT_READ if (not in_eof and len(in_to_sock) < HIGH_WATER) else 0)
+        set_mask(out_fd, selectors.EVENT_WRITE if sock_to_out else 0)
+        ev = 0
+        if not sock_eof and len(sock_to_out) < HIGH_WATER:
+            ev |= selectors.EVENT_READ
+        if in_to_sock:
+            ev |= selectors.EVENT_WRITE
+        set_mask(s_fd, ev)
+
+    sync_masks()
+    try:
+        while True:
+            if sock_eof and not sock_to_out:
+                break
+            events = sel.select(timeout=5.0)
+            for key_obj, mask in events:
+                fd = key_obj.fd
+                if fd == in_fd and (mask & selectors.EVENT_READ):
+                    try:
+                        data = os.read(in_fd, CHUNK)
+                        if not data:
+                            in_eof = True
+                        else:
+                            in_to_sock.extend(data)
+                    except BlockingIOError:
+                        pass
+                    except OSError:
+                        in_eof = True
+                elif fd == s_fd:
+                    if mask & selectors.EVENT_READ:
+                        try:
+                            data = os.read(s_fd, CHUNK)
+                            if not data:
+                                sock_eof = True
+                            else:
+                                sock_to_out.extend(data)
+                        except BlockingIOError:
+                            pass
+                        except OSError:
+                            sock_eof = True
+                    if (mask & selectors.EVENT_WRITE) and in_to_sock:
+                        try:
+                            n = os.write(s_fd, in_to_sock)
+                            del in_to_sock[:n]
+                        except BlockingIOError:
+                            pass
+                        except OSError:
+                            sock_eof = True
+                elif fd == out_fd and (mask & selectors.EVENT_WRITE) and sock_to_out:
+                    try:
+                        n = os.write(out_fd, sock_to_out)
+                        del sock_to_out[:n]
+                    except BlockingIOError:
+                        pass
+                    except OSError:
+                        return
+            if in_eof and not in_to_sock and not in_shut_wr:
+                in_shut_wr = True
+                try:
+                    sock.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+            sync_masks()
+    finally:
+        sock.close()
+
+
+if __name__ == "__main__":
+    main()
