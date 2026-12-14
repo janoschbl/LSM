@@ -393,6 +393,19 @@ final class WindowScene {
         return false
     }
 
+    // Fast in-memory focus check (0.01ms, zero XPC/AX IPC) for high-frequency CGEventPost
+    // input (move/scroll/evkey/btn). Falls back to synchronous AX verification only when
+    // cached keyFocus does not already authorize `wid`.
+    func fastKeyboard(_ wid: CGWindowID) -> Bool {
+        guard let node = nodes[wid], node.kind != .tooltip, !blocked(wid) else { return false }
+        if keyFocus != 0 {
+            if keyFocus == wid { return true }
+            if (node.kind == .menu || node.kind == .suggestion || node.modal) && anchored(wid, to: keyFocus) { return true }
+            if let f = nodes[keyFocus], (f.kind == .menu || f.kind == .suggestion), anchored(keyFocus, to: wid) { return true }
+        }
+        return keyboard(wid)
+    }
+
     func keyboard(_ wid: CGWindowID) -> Bool {
         guard let node = nodes[wid], node.kind != .tooltip, !blocked(wid),
               NSWorkspace.shared.frontmostApplication?.processIdentifier == node.pid else { return false }
