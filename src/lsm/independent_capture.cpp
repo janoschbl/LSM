@@ -43,7 +43,9 @@ bool CaptureConnection::connect_vsock(int port, const std::string& hello,
                                       const std::atomic<bool>& running, std::string& reply) {
     const int fd = ::socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
-    const timeval limit{0, 200000};
+    const int rcvbuf = 4 * 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
+    const timeval limit{1, 0};
     if (setsockopt(fd, AF_VSOCK, SO_VM_SOCKETS_CONNECT_TIMEOUT, &limit, sizeof limit) != 0) {
         ::close(fd);
         return false;
@@ -65,10 +67,14 @@ bool CaptureConnection::connect_vsock(int port, const std::string& hello,
     proc_.out_r = fd;
     proc_.in_w = writer;
     vsock_ = true;
-    if (send("AUTH " + secret) && send(hello) && line(reply, running, 1500, 4096) &&
-        (reply == "H 1" || reply.starts_with("E "))) return true;
+    const bool sent = send("AUTH " + secret) && send(hello);
+    const bool got = sent && line(reply, running, 3500, 4096);
+    if (got && (reply == "H 1" || reply.starts_with("E "))) return true;
 
-    {
+    // Only clear the global token on auth failure (peer closed before sending H 1 / E ),
+    // not on a transient read timeout under heavy guest load.
+    const bool auth_failed = sent && !got && proc_.out_r < 0 && reply.empty();
+    if (auth_failed) {
         std::lock_guard lock(token_mu);
         if (token == secret) token.clear();
     }
@@ -84,7 +90,14 @@ bool CaptureConnection::connect(int port, bool video, int version,
                                 const std::atomic<bool>& running, std::string& reply) {
     const std::string hello = video ? "VIDEO " + std::to_string(version) : "INPUT 1";
     const bool try_vsock = env("VSOCK") != "0";
-    if (try_vsock && connect_vsock(port, hello, running, reply)) return true;
+    if (try_vsock) {
+        if (connect_vsock(port, hello, running, reply)) return true;
+        if (running.load()) {
+            // Retry once before falling back to SSH (handles transient connect hiccups or refreshed token).
+            sleep_ms(50);
+            if (connect_vsock(port, hello, running, reply)) return true;
+        }
+    }
     if (!running.load()) return false;
     auto command = ssh_argv(port);
     bool started = false;
@@ -106,6 +119,7 @@ bool CaptureConnection::connect(int port, bool video, int version,
     if (!running.load()) return false;
     std::string remote;
     if (video && !started) remote = start_helper() + R"( >/dev/null 2>&1 || exit 1; )";
+    if (try_vsock) log_line("capture", hello + ": vsock unavailable, falling back to SSH relay");
     // Only try the legacy protocol when nc actually connected and the helper closed it.
     // An SSH failure or a missing socket during boot is not a version mismatch.
     command.push_back(remote + "/usr/bin/nc -U " + kSocket + (video ? " && printf 'L\\n'" : ""));
