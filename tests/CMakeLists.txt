@@ -22,6 +22,11 @@ add_executable(lsm-capture-frame-test capture_frame.cpp)
 target_link_libraries(lsm-capture-frame-test PRIVATE lsm-capture-frame)
 add_test(NAME capture-frame COMMAND lsm-capture-frame-test)
 
+add_executable(lsm-idle-pause-mount-test idle_pause_mount.cpp)
+target_compile_options(lsm-idle-pause-mount-test PRIVATE -Wall -Wextra)
+target_link_libraries(lsm-idle-pause-mount-test PRIVATE lsm-session)
+add_test(NAME idle-pause-mount COMMAND lsm-idle-pause-mount-test)
+
 # Benchmarks against a running macOS runtime (not run by ctest).
 add_executable(lsm-capture-check bench/capture_check.cpp)
 target_compile_options(lsm-capture-check PRIVATE -Wall -Wextra)
