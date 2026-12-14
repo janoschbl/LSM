@@ -139,6 +139,8 @@ final class VideoMailbox: @unchecked Sendable {
     init(partial: Bool) { self.partial = partial }
     private var scene: String?
     private var clipboard: String?
+    private var clipboardImage: Data?
+    private var cursorShape: String?
     private var notice: String?
     private var ended = false
 
@@ -173,6 +175,24 @@ final class VideoMailbox: @unchecked Sendable {
         condition.unlock()
     }
 
+    func copyImage(_ png: Data) {
+        condition.lock()
+        if !ended {
+            clipboardImage = png
+            condition.signal()
+        }
+        condition.unlock()
+    }
+
+    func cursor(_ line: String) {
+        condition.lock()
+        if !ended {
+            cursorShape = line
+            condition.signal()
+        }
+        condition.unlock()
+    }
+
     func report(_ message: String) {
         condition.lock()
         notice = "D " + message.components(separatedBy: .newlines).joined(separator: " ")
@@ -201,15 +221,19 @@ final class VideoMailbox: @unchecked Sendable {
         var lastSent = clock.now
         while true {
             condition.lock()
-            if !ended, scene == nil, clipboard == nil, notice == nil, order.isEmpty {
+            if !ended, scene == nil, clipboard == nil, clipboardImage == nil, cursorShape == nil, notice == nil, order.isEmpty {
                 _ = condition.wait(until: Date(timeIntervalSinceNow: 1))
             }
             let done = ended
             let nextScene = scene
             let nextClip = clipboard
+            let nextClipImage = clipboardImage
+            let nextCursor = cursorShape
             let nextNotice = notice
             scene = nil
             clipboard = nil
+            clipboardImage = nil
+            cursorShape = nil
             notice = nil
             let nextID = order.isEmpty ? nil : order.removeFirst()
             let capture = nextID.flatMap { frames.removeValue(forKey: $0) }
@@ -219,7 +243,11 @@ final class VideoMailbox: @unchecked Sendable {
             if let nextNotice, !peer.send(nextNotice) { return }
             if done { return }
             if let nextScene, !peer.send(nextScene) { return }
+            if let nextCursor, !peer.send(nextCursor) { return }
             if let nextClip, !peer.send(nextClip) { return }
+            if let nextClipImage {
+                if !peer.send(Data("CI \(nextClipImage.count)\n".utf8)) || !peer.send(nextClipImage) { return }
+            }
             if let id = nextID, let capture {
                 // A whole frame every 10 s while the window changes, should the host ever have
                 // missed a region.
@@ -234,7 +262,7 @@ final class VideoMailbox: @unchecked Sendable {
                 for part in parts ?? [] where !peer.send(part) { return }
                 if parts != nil { lastSent = clock.now }
             }
-            if nextScene != nil || nextClip != nil || nextNotice != nil { lastSent = clock.now }
+            if nextScene != nil || nextCursor != nil || nextClip != nil || nextClipImage != nil || nextNotice != nil { lastSent = clock.now }
             if clock.now - lastSent >= .seconds(1) {
                 if !peer.send("K") { return }
                 lastSent = clock.now

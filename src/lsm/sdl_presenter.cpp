@@ -2,18 +2,25 @@
 #include "traffic_lights.hpp"
 #include "util.hpp"
 
+#include <fcntl.h>
+#include <spawn.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <regex>
 #include <set>
+#include <sstream>
 #include <thread>
+
+extern char** environ;
 
 namespace lsm::lnx {
 
@@ -30,6 +37,19 @@ constexpr int64_t kResizeEveryMs = 40, kResizeSettleMs = 700;
 static void hypr_dispatch(const std::string& addr, const std::string& what);
 static std::string hypr_resize(int w, int h);
 
+SDL_SystemCursor cursor_shape_to_sdl(const std::string& shape) {
+    if (shape == "ibeam") return SDL_SYSTEM_CURSOR_TEXT;
+    if (shape == "pointer") return SDL_SYSTEM_CURSOR_POINTER;
+    if (shape == "ew") return SDL_SYSTEM_CURSOR_EW_RESIZE;
+    if (shape == "ns") return SDL_SYSTEM_CURSOR_NS_RESIZE;
+    if (shape == "nwse") return SDL_SYSTEM_CURSOR_NWSE_RESIZE;
+    if (shape == "nesw") return SDL_SYSTEM_CURSOR_NESW_RESIZE;
+    if (shape == "crosshair") return SDL_SYSTEM_CURSOR_CROSSHAIR;
+    if (shape == "not-allowed") return SDL_SYSTEM_CURSOR_NOT_ALLOWED;
+    if (shape == "grab") return SDL_SYSTEM_CURSOR_MOVE;
+    return SDL_SYSTEM_CURSOR_DEFAULT;
+}
+
 const char* scancode_to_qcode(SDL_Scancode sc) {
     if (sc >= SDL_SCANCODE_A && sc <= SDL_SCANCODE_Z) {
         static const char* L[26] = {"a","b","c","d","e","f","g","h","i","j","k","l","m",
@@ -43,6 +63,10 @@ const char* scancode_to_qcode(SDL_Scancode sc) {
     if (sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F12) {
         static const char* F[12] = {"f1","f2","f3","f4","f5","f6","f7","f8","f9","f10","f11","f12"};
         return F[sc - SDL_SCANCODE_F1];
+    }
+    if (sc >= SDL_SCANCODE_F13 && sc <= SDL_SCANCODE_F24) {
+        static const char* F2[12] = {"f13","f14","f15","f16","f17","f18","f19","f20","f21","f22","f23","f24"};
+        return F2[sc - SDL_SCANCODE_F13];
     }
     switch (sc) {
         case SDL_SCANCODE_0: return "0";
@@ -65,6 +89,8 @@ const char* scancode_to_qcode(SDL_Scancode sc) {
         case SDL_SCANCODE_SLASH: return "slash";
         case SDL_SCANCODE_NONUSBACKSLASH: return "less";
         case SDL_SCANCODE_CAPSLOCK: return "caps_lock";
+        case SDL_SCANCODE_LANG1: return "caps_lock";
+        case SDL_SCANCODE_LANG2: return "lang2";
         case SDL_SCANCODE_INSERT: return "insert";
         case SDL_SCANCODE_HOME: return "home";
         case SDL_SCANCODE_PAGEUP: return "pgup";
@@ -105,9 +131,75 @@ const char* scancode_to_qcode(SDL_Scancode sc) {
     }
 }
 
+static bool cmd_on_path(const char* name) {
+    for (const char* dir : {"/usr/local/bin", "/usr/bin", "/bin"})
+        if (access((std::string(dir) + "/" + name).c_str(), X_OK) == 0) return true;
+    const char* path = std::getenv("PATH");
+    if (!path) return false;
+    std::istringstream ss(path);
+    for (std::string dir; std::getline(ss, dir, ':');)
+        if (!dir.empty() && access((dir + "/" + name).c_str(), X_OK) == 0) return true;
+    return false;
+}
+
+static bool run_wl_copy(const std::string& text, const std::string& mime = "text/plain;charset=utf-8") {
+    int in[2];
+    if (pipe2(in, O_CLOEXEC) != 0) return false;
+    const int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, in[0], 0);
+    if (devnull >= 0) {
+        posix_spawn_file_actions_adddup2(&fa, devnull, 1);
+        posix_spawn_file_actions_adddup2(&fa, devnull, 2);
+    }
+    char arg0[] = "wl-copy";
+    char arg1[] = "--type";
+    std::string mime_mut = mime;
+    char* argv[] = {arg0, arg1, mime_mut.data(), nullptr};
+    pid_t pid = -1;
+    const int rc = posix_spawnp(&pid, "wl-copy", &fa, nullptr, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(in[0]);
+    if (devnull >= 0) close(devnull);
+    if (rc != 0) {
+        close(in[1]);
+        return false;
+    }
+    size_t pos = 0;
+    bool ok = true;
+    while (pos < text.size()) {
+        const ssize_t n = ::write(in[1], text.data() + pos, text.size() - pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { ok = false; break; }
+        pos += static_cast<size_t>(n);
+    }
+    close(in[1]);
+    int st = 0;
+    const int64_t deadline = now_ms() + 3000;
+    for (;;) {
+        const pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) return ok && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        if (r < 0) return false;
+        if (now_ms() > deadline) {
+            ::kill(pid, SIGKILL);
+            waitpid(pid, &st, 0);
+            return false;
+        }
+        sleep_ms(10);
+    }
+}
+
 SdlPresenter::SdlPresenter() = default;
 
 SdlPresenter::~SdlPresenter() {
+    stop_wl_watcher();
+    {
+        std::lock_guard<std::mutex> lk(clip_mu_);
+        wl_clip_stop_ = true;
+    }
+    wl_clip_cv_.notify_all();
+    if (wl_clip_write_t_.joinable()) wl_clip_write_t_.join();
     {
         std::lock_guard<std::mutex> lk(tile_mu_);
         tile_stop_ = true;
@@ -116,7 +208,87 @@ SdlPresenter::~SdlPresenter() {
     if (int fd = events_fd_.exchange(-1); fd >= 0) { shutdown(fd, SHUT_RDWR); close(fd); }
     for (auto* t : {&tile_t_, &events_t_}) if (t->joinable()) t->join();
     while (!wins_.empty()) do_destroy(wins_.begin()->first);
+    for (auto& [k, c] : cursors_) if (c) SDL_DestroyCursor(c);
+    cursors_.clear();
     SDL_Quit();
+}
+
+void SdlPresenter::wl_clipboard_writer() {
+    for (;;) {
+        std::pair<std::string, std::string> item;
+        {
+            std::unique_lock<std::mutex> lk(clip_mu_);
+            wl_clip_cv_.wait(lk, [&] { return wl_clip_pending_.has_value() || wl_clip_stop_; });
+            if (wl_clip_stop_) return;
+            item = std::move(*wl_clip_pending_);
+            wl_clip_pending_.reset();
+        }
+        run_wl_copy(item.second, item.first);
+    }
+}
+
+void SdlPresenter::stop_wl_watcher() {
+    wl_watch_stop_.store(true);
+    if (int pid = wl_watch_pid_.load(); pid > 0) ::kill(-pid, SIGTERM);
+    if (wl_clip_watch_t_.joinable()) wl_clip_watch_t_.join();
+}
+
+void SdlPresenter::wl_clipboard_watcher() {
+    while (!wl_watch_stop_.load()) {
+        Proc p;
+        // One base64 line per Wayland clipboard change; works even while LSM is unfocused via
+        // zwlr_data_control_v1 / ext-data-control-v1.
+        if (!spawn({"wl-paste", "--no-newline", "--watch", "sh", "-c",
+                    R"SH(types=$(wl-paste --list-types 2>/dev/null); if printf '%s
+' "$types" | grep -qxE 'text/plain(;charset=utf-8)?'; then printf 'T:'; wl-paste --no-newline --type text/plain 2>/dev/null | head -c 1000001 | base64 -w0; echo; elif printf '%s
+' "$types" | grep -qx 'image/png'; then printf 'I:'; wl-paste --type image/png 2>/dev/null | head -c 16777217 | base64 -w0; echo; fi)SH"}, p)) {
+            sleep_ms(1000);
+            continue;
+        }
+        close_in(p);
+        wl_watch_pid_.store(p.pid);
+        std::string buf;
+        while (!wl_watch_stop_.load()) {
+            const int n = read_some(p, buf, 200);
+            if (n < 0) break;
+            if (n == 0) continue;
+            for (size_t nl; (nl = buf.find('\n')) != std::string::npos; buf.erase(0, nl + 1)) {
+                std::string line = buf.substr(0, nl);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.size() < 3) continue;
+                const bool is_png = line.starts_with("I:");
+                if (!is_png && !line.starts_with("T:")) continue;
+                std::string payload = b64_decode(line.substr(2));
+                if (is_png) {
+                    if (payload.empty() || payload.size() > 16u * 1024u * 1024u) continue;
+                    bool changed = false;
+                    {
+                        std::lock_guard<std::mutex> lk(clip_mu_);
+                        if (payload != last_clip_png_) {
+                            last_clip_png_ = payload;
+                            changed = true;
+                        }
+                    }
+                    if (changed && streamer_) streamer_->set_guest_clipboard_png(payload);
+                } else {
+                    if (payload.empty() || payload.size() > 1000000) continue;
+                    bool changed = false;
+                    {
+                        std::lock_guard<std::mutex> lk(clip_mu_);
+                        if (payload != last_clip_) {
+                            last_clip_ = payload;
+                            changed = true;
+                        }
+                    }
+                    if (changed && streamer_) streamer_->set_guest_clipboard(payload);
+                }
+            }
+        }
+        wl_watch_pid_.store(-1);
+        if (p.pid > 0) ::kill(-p.pid, SIGTERM);
+        kill_proc(p);
+        if (!wl_watch_stop_.load()) sleep_ms(500);
+    }
 }
 
 bool SdlPresenter::init(std::string& err) {
@@ -130,6 +302,13 @@ bool SdlPresenter::init(std::string& err) {
     wake_event_ = SDL_RegisterEvents(1);
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
+    const char* drv = SDL_GetCurrentVideoDriver();
+    const bool wayland = (drv && std::strcmp(drv, "wayland") == 0) || std::getenv("WAYLAND_DISPLAY");
+    if (wayland) {
+        has_wl_copy_ = cmd_on_path("wl-copy");
+        has_wl_paste_ = cmd_on_path("wl-paste");
+        if (has_wl_copy_) wl_clip_write_t_ = std::thread(&SdlPresenter::wl_clipboard_writer, this);
+    }
     if (tiling_ && std::getenv("HYPRLAND_INSTANCE_SIGNATURE")) {
         tile_rules();
         events_t_ = std::thread(&SdlPresenter::hypr_events, this);
@@ -190,6 +369,8 @@ void SdlPresenter::present_rects(uint32_t wid, int w, int h, std::vector<PixelRe
     Op o; o.kind = Op::Present; o.wid = wid; o.w = w; o.h = h; o.rects = std::move(rects); o.px = std::move(px); push(std::move(o));
 }
 void SdlPresenter::guest_clipboard(const std::string& text) { Op o; o.kind = Op::Clip; o.text = text; push(std::move(o)); }
+void SdlPresenter::guest_clipboard_png(const std::string& png) { Op o; o.kind = Op::ClipPng; o.text = png; push(std::move(o)); }
+void SdlPresenter::set_cursor(const std::string& shape) { Op o; o.kind = Op::Cursor; o.text = shape; push(std::move(o)); }
 void SdlPresenter::arranged(uint32_t wid, bool fits) { Op o; o.kind = Op::Fit; o.wid = wid; o.w = fits; push(std::move(o)); }
 
 void SdlPresenter::quit() { quit_ = true; SDL_Event e{}; e.type = wake_event_; SDL_PushEvent(&e); }
@@ -237,10 +418,40 @@ void SdlPresenter::apply(Op& op) {
                 }
             }
             break;
-        case Op::Clip:
-            last_clip_ = op.text;
-            SDL_SetClipboardText(op.text.c_str());
+        case Op::Clip: {
+            {
+                std::lock_guard<std::mutex> lk(clip_mu_);
+                last_clip_ = op.text;
+                if (has_wl_copy_) wl_clip_pending_ = {"text/plain;charset=utf-8", op.text};
+            }
+            if (has_wl_copy_) wl_clip_cv_.notify_one();
+            else SDL_SetClipboardText(op.text.c_str());
             break;
+        }
+        case Op::ClipPng: {
+            if (!has_wl_copy_ || op.text.empty()) break;
+            {
+                std::lock_guard<std::mutex> lk(clip_mu_);
+                last_clip_png_ = op.text;
+                wl_clip_pending_ = {"image/png", op.text};
+            }
+            wl_clip_cv_.notify_one();
+            break;
+        }
+        case Op::Cursor:
+            apply_cursor(op.text);
+            break;
+    }
+}
+
+void SdlPresenter::apply_cursor(const std::string& shape) {
+    const SDL_SystemCursor want = cursor_shape_to_sdl(shape);
+    if (want == current_cursor_) return;
+    SDL_Cursor*& cur = cursors_[want];
+    if (!cur) cur = SDL_CreateSystemCursor(want);
+    if (cur) {
+        SDL_SetCursor(cur);
+        current_cursor_ = want;
     }
 }
 
@@ -1005,10 +1216,12 @@ void SdlPresenter::handle(const SDL_Event& e) {
         }
         case SDL_EVENT_KEY_DOWN:
         case SDL_EVENT_KEY_UP: {
+            const bool repeat = e.type == SDL_EVENT_KEY_DOWN && e.key.repeat;
+            if (repeat && !streamer_->guest_events_active()) break;
             const auto wid = wid_of(e.key.windowID);
             if (!wid) break;
             if (const char* q = scancode_to_qcode(e.key.scancode))
-                streamer_->key(modal_target(wid), q, e.type == SDL_EVENT_KEY_DOWN);
+                streamer_->key(modal_target(wid), q, e.type == SDL_EVENT_KEY_DOWN, repeat);
             break;
         }
         case SDL_EVENT_WINDOW_SHOWN:
@@ -1040,8 +1253,7 @@ void SdlPresenter::handle(const SDL_Event& e) {
         case SDL_EVENT_WINDOW_FOCUS_LOST: {
             if (auto it = wins_.find(wid_of(e.window.windowID)); it != wins_.end() && it->second.shown) redraw(it->second);
             if (chrome_press_ && chrome_press_->wid == wid_of(e.window.windowID)) chrome_press_.reset();
-            streamer_->release_input();
-            if (streamer_->mode() == CaptureMode::Independent) focus_lost_ = true;
+            focus_lost_ = true;
             break;
         }
         case SDL_EVENT_WINDOW_HIDDEN: {
@@ -1068,7 +1280,17 @@ void SdlPresenter::handle(const SDL_Event& e) {
             if (char* t = SDL_GetClipboardText()) {
                 std::string s = t;
                 SDL_free(t);
-                if (!s.empty() && s != last_clip_) streamer_->set_guest_clipboard(s);
+                if (!s.empty()) {
+                    bool changed = false;
+                    {
+                        std::lock_guard<std::mutex> lk(clip_mu_);
+                        if (s != last_clip_) {
+                            last_clip_ = s;
+                            changed = true;
+                        }
+                    }
+                    if (changed) streamer_->set_guest_clipboard(s);
+                }
             }
             break;
         }
@@ -1077,6 +1299,10 @@ void SdlPresenter::handle(const SDL_Event& e) {
 }
 
 void SdlPresenter::loop() {
+    if (has_wl_paste_ && !wl_clip_watch_t_.joinable()) {
+        wl_watch_stop_.store(false);
+        wl_clip_watch_t_ = std::thread(&SdlPresenter::wl_clipboard_watcher, this);
+    }
     while (!quit_ && !g_stop) {
         SDL_Event e;
         const bool resizing = std::any_of(wins_.begin(), wins_.end(),
@@ -1089,7 +1315,10 @@ void SdlPresenter::loop() {
         }
         if (focus_lost_) {
             focus_lost_ = false;
-            if (!SDL_GetKeyboardFocus()) dismiss_outside(0);
+            if (!SDL_GetKeyboardFocus()) {
+                if (streamer_) streamer_->release_input();
+                dismiss_outside(0);
+            }
         }
         std::deque<Op> ops;
         {
@@ -1099,6 +1328,7 @@ void SdlPresenter::loop() {
         for (auto& op : ops) apply(op);
         flush_resizes();
     }
+    stop_wl_watcher();
 }
 
 } // namespace lsm::lnx
