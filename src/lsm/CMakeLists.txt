@@ -2,6 +2,7 @@ find_package(SDL3 REQUIRED CONFIG)
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LZ4 REQUIRED IMPORTED_TARGET liblz4)
+pkg_check_modules(WAYLAND_CLIENT IMPORTED_TARGET GLOBAL wayland-client)
 
 set(LSM_BUILD_VERSION "${PROJECT_VERSION}-dev" CACHE STRING "Version string that lsm --version prints")
 
@@ -39,6 +40,10 @@ add_executable(lsm
 )
 target_compile_options(lsm PRIVATE -Wall -Wextra)
 target_link_libraries(lsm PRIVATE lsm-session SDL3::SDL3)
+if(WAYLAND_CLIENT_FOUND)
+    target_compile_definitions(lsm PRIVATE LSM_HAVE_WAYLAND_SHM=1)
+    target_link_libraries(lsm PRIVATE PkgConfig::WAYLAND_CLIENT)
+endif()
 
 install(TARGETS lsm RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(PROGRAMS lsm-prepare.sh DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm)

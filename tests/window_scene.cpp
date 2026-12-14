@@ -79,4 +79,59 @@ int main() {
     check(parse_buttons("9,9,0,16,1/29,9,14,16,1/49,9,14,16,1").empty() &&
           parse_buttons("9,9,14,16,2/29,9,14,16,1/49,9,14,16,1").empty() &&
           parse_buttons("a,9,14,16,1/29,9,14,16,1/49,9,14,16,1").empty(), "Malformed buttons give none");
+
+    // Chromium/Electron link-hover status strip (layer 0, 631x25) & Caps Lock badge (layer 3, 84x77)
+    const GuestWindow chromium{.wid=67, .pid=1919, .z=0, .x=10, .y=40, .w=1900, .h=1034,
+                               .bundle="org.chromium.Chromium"};
+    GuestWindow status_strip{.wid=76, .pid=1919, .layer=0, .z=1, .x=32, .y=1043, .w=631, .h=25,
+                             .bundle=chromium.bundle};
+    attach_popup(status_strip, chromium);
+    check(status_strip.parent == chromium.wid && status_strip.embedded && !status_strip.presented(),
+          "Chromium link-hover status strip embeds inside parent window instead of spawning a floating window");
+    check(!covers_window(status_strip, chromium), "Embedded status strip must not mask parent pixels");
+
+    GuestWindow caps_badge{.wid=50, .pid=1919, .layer=3, .z=2, .x=230, .y=357, .w=84, .h=77,
+                           .bundle=chromium.bundle};
+    attach_popup(caps_badge, chromium);
+    check(caps_badge.parent == chromium.wid && caps_badge.embedded && !caps_badge.presented(),
+          "macOS layer-3 Caps Lock badge embeds inside parent window without white popup box");
+    check(!covers_window(caps_badge, chromium), "Embedded Caps Lock badge must not be filled with #ECECEC");
+
+    GuestWindow chromium_win2{.wid=99, .pid=1919, .layer=0, .z=3, .x=100, .y=100, .w=900, .h=650,
+                              .bundle=chromium.bundle};
+    attach_popup(chromium_win2, chromium);
+    check(chromium_win2.normal() && chromium_win2.presented() && !chromium_win2.embedded,
+          "A real second browser window stays independent");
+
+    // Chromium/Electron in-bounds menu and nested submenu composite inline inside the root window.
+    const GuestWindow browser_ind{.wid=67, .pid=1919, .z=0, .x=0, .y=31, .w=945, .h=1034, .independent=true};
+    const GuestWindow profiles_menu{.wid=1232, .pid=1919, .z=1, .x=6, .y=557, .w=240, .h=469,
+                                    .parent=67, .kind=WindowKind::Menu, .independent=true};
+    const GuestWindow bookmarks_sub{.wid=1233, .pid=1919, .z=2, .x=248, .y=726, .w=300, .h=72,
+                                    .parent=1232, .kind=WindowKind::Menu, .independent=true};
+    const GuestWindow overflow_menu{.wid=1234, .pid=1919, .z=3, .x=850, .y=557, .w=240, .h=469,
+                                    .parent=67, .kind=WindowKind::Menu, .independent=true};
+    check(show_inline(profiles_menu, browser_ind, true, &browser_ind),
+          "In-bounds profile menu composites inline inside its parent window");
+    check(show_inline(bookmarks_sub, profiles_menu, true, &browser_ind),
+          "In-bounds nested Bookmarks submenu composites inline inside the root window");
+    check(!show_inline(overflow_menu, browser_ind, true, &browser_ind),
+          "A menu extending past the parent window falls back to a Wayland popup");
+
+    // Inline menu and nested submenu bounds map clicks in the top 52px accurately to menu-local coords.
+    const InlineRect browser_rect{0, 0, double(browser_ind.w), double(browser_ind.h)};
+    const auto menu_rect = inline_bounds(browser_ind, browser_ind, browser_rect, profiles_menu);
+    const auto sub_rect = inline_bounds(browser_ind, profiles_menu, menu_rect, bookmarks_sub);
+    double mx = sub_rect.x + 49, my = sub_rect.y + 26;
+    check(sub_rect.to_local(bookmarks_sub, mx, my) && mx == 49 && my == 26,
+          "Top 52px of a 300x72 nested Bookmarks submenu maps accurately to submenu coordinates");
+
+    // Layer-0 menus, submenus, modal sheets, and suggestions are never normal() toplevel windows.
+    check(browser_ind.normal(), "Primary browser window is normal()");
+    check(!profiles_menu.normal() && !bookmarks_sub.normal() && !sheet.normal(),
+          "Layer-0 menus, submenus, and sheets must not satisfy normal()");
+    const GuestWindow suggestion_ind{.wid=1279, .pid=1919, .layer=0, .z=4, .x=11, .y=42, .w=66, .h=20,
+                                     .parent=67, .kind=WindowKind::Suggestion, .independent=true};
+    check(!suggestion_ind.normal() && !show_inline(suggestion_ind, browser_ind, true, &browser_ind),
+          "Suggestion overlays are non-normal and not inlined");
 }

@@ -22,6 +22,18 @@ add_executable(lsm-capture-frame-test capture_frame.cpp)
 target_link_libraries(lsm-capture-frame-test PRIVATE lsm-capture-frame)
 add_test(NAME capture-frame COMMAND lsm-capture-frame-test)
 
+find_package(SDL3 REQUIRED CONFIG)
+add_executable(lsm-host-invariants-test host_invariants.cpp ${PROJECT_SOURCE_DIR}/src/lsm/sdl_presenter.cpp)
+target_compile_options(lsm-host-invariants-test PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+target_link_libraries(lsm-host-invariants-test PRIVATE lsm-session SDL3::SDL3)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(WAYLAND_CLIENT IMPORTED_TARGET wayland-client)
+if(WAYLAND_CLIENT_FOUND)
+    target_compile_definitions(lsm-host-invariants-test PRIVATE LSM_HAVE_WAYLAND_SHM=1)
+    target_link_libraries(lsm-host-invariants-test PRIVATE PkgConfig::WAYLAND_CLIENT)
+endif()
+add_test(NAME host-invariants COMMAND lsm-host-invariants-test)
+
 # Benchmarks against a running macOS runtime (not run by ctest).
 add_executable(lsm-capture-check bench/capture_check.cpp)
 target_compile_options(lsm-capture-check PRIVATE -Wall -Wextra)
