@@ -259,8 +259,35 @@ void Streamer::independent_input() {
     std::set<int> buttons;
     int64_t last_guest_req_ms = 0;
 
-    auto request = [&](const std::string& command, bool count = true) {
-        if (count) ++asked_;
+    // Input LSM sends without asking the guest still has to wake LSMCapture from its idle frame
+    // rate. That goes over a connection of its own: a slow or reconnecting helper must never hold
+    // up the keys and pointer moves behind it.
+    std::mutex wake_mu;
+    std::condition_variable wake_cv;
+    bool wake_wanted = false, wake_stop = false;
+    std::thread waker([&] {
+        std::unique_ptr<CaptureConnection> link;
+        std::unique_lock lock(wake_mu);
+        for (;;) {
+            wake_cv.wait(lock, [&] { return wake_wanted || wake_stop; });
+            if (wake_stop) return;
+            wake_wanted = false;
+            lock.unlock();
+            std::string reply;
+            if (!watching()) link.reset();
+            else {
+                if (!link) {
+                    link = std::make_unique<CaptureConnection>();
+                    if (!link->connect(ssh_port_, false, 1, running_, reply) || reply != "H 1") link.reset();
+                }
+                if (link && (!link->send("wake 0") || !link->line(reply, running_, 750, 128))) link.reset();
+            }
+            lock.lock();
+        }
+    });
+
+    auto request = [&](const std::string& command) {
+        ++asked_;
         std::string reply;
         if (!watching()) { relay.reset(); return reply; }
         if (!relay) {
@@ -280,8 +307,14 @@ void Streamer::independent_input() {
         return reply;
     };
     auto maybe_wake = [&] {
-        if (watching() && now_ms() - last_guest_req_ms >= 2000)
-            request("wake 0", false);
+        const int64_t now = now_ms();
+        if (!watching() || now - last_guest_req_ms < 2000) return;
+        last_guest_req_ms = now;
+        {
+            std::lock_guard lock(wake_mu);
+            wake_wanted = true;
+        }
+        wake_cv.notify_one();
     };
     auto send = [&](const std::string& events) {
         std::string reply;
@@ -392,6 +425,12 @@ void Streamer::independent_input() {
         }
     }
     release();
+    {
+        std::lock_guard lock(wake_mu);
+        wake_stop = true;
+    }
+    wake_cv.notify_one();
+    waker.join();
 }
 
 } // namespace lsm::lnx

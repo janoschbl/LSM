@@ -72,8 +72,9 @@ bool CaptureConnection::connect_vsock(int port, const std::string& hello,
     if (got && (reply == "H 1" || reply.starts_with("E "))) return true;
 
     // Only clear the global token on auth failure (peer closed before sending H 1 / E ),
-    // not on a transient read timeout under heavy guest load.
-    const bool auth_failed = sent && !got && proc_.out_r < 0 && reply.empty();
+    // not on a transient read timeout under heavy guest load. A peer that closes right after
+    // AUTH can make the second send fail already.
+    const bool auth_failed = !got && reply.empty() && (!sent || proc_.out_r < 0);
     if (auth_failed) {
         std::lock_guard lock(token_mu);
         if (token == secret) token.clear();
