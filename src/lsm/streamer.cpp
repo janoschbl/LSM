@@ -595,24 +595,24 @@ void Streamer::apply_window_list(const std::string& list) {
             order.push_back(g.wid);
         }
         // Anchor transient popovers and in-window Chromium status strips to the app's front window.
+        // Strips first: one of them must not become a popover's parent.
         if (mode_ == CaptureMode::DesktopCrop) for (auto& [wid, g] : seen) {
-            if (g.is_toplevel()) {
-                if (g.h <= 48 && g.title.empty()) {
-                    for (const auto& [w2, p] : seen) {
-                        if (w2 != wid && p.is_toplevel() && p.pid == g.pid && p.z < g.z &&
-                            p.h > 120 && contains_window(p, g)) {
-                            g.parent = w2;
-                            g.embedded = true;
-                            break;
-                        }
-                    }
+            if (!g.is_toplevel() || g.h > 48 || !g.title.empty()) continue;
+            for (const auto& [w2, p] : seen) {
+                if (w2 != wid && p.is_toplevel() && p.pid == g.pid && p.z < g.z &&
+                    p.h > 120 && contains_window(p, g)) {
+                    g.parent = w2;
+                    g.embedded = true;
+                    break;
                 }
-                continue;
             }
+        }
+        if (mode_ == CaptureMode::DesktopCrop) for (auto& [wid, g] : seen) {
+            if (g.is_toplevel()) continue;
             int best = -1;
             const Win* best_p = nullptr;
             for (const auto& [w2, p] : seen)
-                if (p.is_toplevel() && p.pid == g.pid && p.z > best) { best = p.z; best_p = &p; }
+                if (p.is_toplevel() && !p.embedded && p.pid == g.pid && p.z > best) { best = p.z; best_p = &p; }
             if (best_p) {
                 g.parent = best_p->wid;
                 if (contains_window(*best_p, g) && g.z > best_p->z) g.embedded = true;
@@ -718,8 +718,9 @@ bool Streamer::resize_floating(uint32_t wid, int w, int h) {
     if (std::abs(g.w - w) <= 6 && std::abs(g.h - h) <= 6) return false;
     int sw, sh;
     { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; }
+    if (sw < 200 || sh - kMenuBarPt < 200) return false;
     const int tw = std::clamp(w, 200, sw);
-    const int th = std::clamp(h, 200, std::max(200, sh - kMenuBarPt));
+    const int th = std::clamp(h, 200, sh - kMenuBarPt);
     const int tx = std::clamp(g.x, 0, std::max(0, sw - tw));
     const int ty = std::clamp(g.y, kMenuBarPt, std::max(kMenuBarPt, sh - th));
     arrange(wid, tx, ty, tw, th);
@@ -866,6 +867,9 @@ void Streamer::arrange_loop() {
             tiled = tiled_;
         }
         if (t.w < 0) { uncover(g, tiled); continue; }   // floating on screen: above the tiles
+        // A floating window being resized (resize_floating) still goes above the tiles.
+        const bool floating = !tiled.contains(wid) && !hidden.contains(wid);
+        const std::set<uint32_t>& below = floating ? tiled : hidden;
         int sw, sh;
         { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; }
         // macOS keeps windows below its menu bar and on screen.
@@ -877,15 +881,19 @@ void Streamer::arrange_loop() {
         auto near = [](const Win& a, const Rect& r, int d) {
             return std::abs(a.x - r.x) <= 2 && std::abs(a.y - r.y) <= 2 && std::abs(a.w - r.w) <= d && std::abs(a.h - r.h) <= d;
         };
-        if (near(g, t, 2)) { misses.erase(wid); uncover(g, hidden); continue; }
+        if (near(g, t, 2)) { misses.erase(wid); uncover(g, below); continue; }
         if (auto w = wait_until.find(wid); w != wait_until.end() && now_ms() < w->second) continue;
         {
             // Asked for this frame before and macOS made the window what it still is: done.
-            std::lock_guard<std::mutex> lk(ar_mu_);
+            std::unique_lock<std::mutex> lk(ar_mu_);
             auto it = ar_done_.find(wid);
             if (it != ar_done_.end()) {
                 const Rect& a = it->second.first;
-                if (a.x == t.x && a.y == t.y && a.w == t.w && a.h == t.h && is(g, it->second.second)) continue;
+                if (a.x == t.x && a.y == t.y && a.w == t.w && a.h == t.h && is(g, it->second.second)) {
+                    lk.unlock();
+                    if (floating) uncover(g, tiled);
+                    continue;
+                }
             }
         }
         // Couldn't even start (off screen, a corner under its own app's window): try again at the
@@ -952,8 +960,10 @@ void Streamer::arrange_loop() {
             continue;
         }
         misses.erase(wid);
-        uncover(g, hidden);
-        if (fits) {
+        uncover(g, below);
+        // A floating window that keeps its own size stays as it is: without this, every sync
+        // (2 s) would drag its corners again.
+        if (fits || floating) {
             std::lock_guard<std::mutex> lk(ar_mu_);
             ar_done_[wid] = {t, Rect{g.x, g.y, g.w, g.h}};
         }
@@ -1446,7 +1456,7 @@ void Streamer::close_window(uint32_t wid) {
 
 Streamer::Hit Streamer::hit_test(uint32_t wid, int x, int y) {
     Win g;
-    if (!lookup(wid, g) || !g.normal() || g.is_setup_assistant()) return Hit::Content;
+    if (!lookup(wid, g) || !(g.independent ? g.normal() : g.is_toplevel()) || g.is_setup_assistant()) return Hit::Content;
     if (g.independent && g.buttons.size() == 3) {
         // LSM's own traffic lights, where macOS has them (see GuestWindow::buttons).
         static constexpr Hit kinds[3] = {Hit::Close, Hit::Minimize, Hit::Zoom};

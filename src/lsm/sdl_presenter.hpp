@@ -41,6 +41,7 @@ public:
     void quit();
 
 private:
+    friend struct PresenterTestPeer;
     struct HostWin {
         SDL_Window* win = nullptr;
         SDL_Renderer* ren = nullptr;
@@ -185,6 +186,11 @@ std::vector<PixelRect> union_dirty_rects(const std::vector<PixelRect>& a, const 
                                          int max_w, int max_h);
 void blit_bgra_rects(uint8_t* dst, int dst_w, int dst_h, const uint8_t* src, int src_w, int src_h,
                      const std::vector<PixelRect>& rects);
+// The overlays (boxes) that a partial update touches. rects grows to cover each of them, so that
+// they are blended onto restored pixels, never onto their own last result.
+std::vector<size_t> restore_overlays(std::vector<PixelRect>& rects, const std::vector<PixelRect>& boxes,
+                                     int max_w, int max_h);
+bool rect_opaque(const uint8_t* bgra, int w, int h, const PixelRect& r);
 PixelRect compute_opaque_rect(bool is_normal, int win_w, int win_h, int pw, int ph,
                               const SDL_FRect& dst, const uint8_t* bgra_mem);
 bool guest_size_diverged(int win_w, int win_h, int guest_w, int guest_h, bool is_fullscreen);

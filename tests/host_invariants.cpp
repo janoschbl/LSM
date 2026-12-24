@@ -7,6 +7,8 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <vector>
 
@@ -27,6 +29,34 @@ struct StreamerTestPeer {
         Streamer::Win w;
         static_cast<GuestWindow&>(w) = g;
         s.wins_[g.wid] = std::move(w);
+    }
+    static void list(Streamer& s, const std::string& windows) { s.apply_window_list(windows); }
+    static GuestWindow win(Streamer& s, uint32_t wid) {
+        std::lock_guard lock(s.mu_);
+        return s.wins_.at(wid);
+    }
+};
+
+struct PresenterTestPeer {
+    static void show(SdlPresenter& p, const GuestWindow& g, uint8_t value = 255) {
+        p.do_upsert(g, 1);
+        p.do_present(g.wid, g.w, g.h, std::vector<uint8_t>(size_t(g.w) * g.h * 4, value));
+    }
+    static uint32_t target(const SdlPresenter& p, uint32_t wid, double x, double y) {
+        return p.pointer_target(wid, x, y) ? wid : 0;
+    }
+    static SDL_HitTestResult hit(SdlPresenter& p, uint32_t wid, int x, int y) {
+        const SDL_Point at{x, y};
+        return SdlPresenter::hit_cb(p.wins_.at(wid).win, &at, &p);
+    }
+    static void dismiss(SdlPresenter& p, uint32_t wid) { p.wins_.at(wid).dismissed = true; }
+    static void patch(SdlPresenter& p, uint32_t wid, const PixelRect& r, uint8_t value) {
+        const auto& g = p.wins_.at(wid).g;
+        p.do_present_rects(wid, g.w, g.h, {r}, std::vector<uint8_t>(size_t(r.w) * r.h * 4, value));
+    }
+    static uint8_t kept(const SdlPresenter& p, uint32_t wid, int x, int y) {
+        const auto& hw = p.wins_.at(wid);
+        return hw.last_px[(size_t(y) * hw.tw + x) * 4];
     }
 };
 
@@ -230,6 +260,41 @@ int main() {
         check(r4.w == 0 && r4.h == 0, "popup/menu windows return empty opaque rect");
     }
 
+    // Any see-through pixel clears the hint, not only one at the edge.
+    {
+        std::vector<uint8_t> hole(size_t(200) * 200 * 4, 255);
+        hole[(size_t(90) * 200 + 70) * 4 + 3] = 254;
+        check(compute_opaque_rect(true, 200, 200, 200, 200, SDL_FRect{0, 0, 200, 200}, hole.data()).w == 0,
+              "one transparent pixel inside clears the opaque rect");
+        check(rect_opaque(hole.data(), 200, 200, {0, 0, 70, 200}) && !rect_opaque(hole.data(), 200, 200, {60, 80, 20, 20}),
+              "rect_opaque looks at its own rect only");
+    }
+
+    // A partial update under translucent overlays gives the same pixels as a full one.
+    {
+        constexpr int W = 40, H = 30;
+        std::vector<uint8_t> frame(size_t(W) * H * 4);
+        for (size_t i = 0; i < frame.size(); ++i) frame[i] = i % 4 == 3 ? 255 : uint8_t(i * 7);
+        const std::vector<PixelRect> boxes{{2, 2, 12, 12}, {10, 10, 12, 12}, {30, 20, 8, 8}};
+        const std::vector<uint8_t> glass(size_t(12) * 12 * 4, 100);   // premultiplied, alpha 100
+        auto blend = [&](std::vector<uint8_t>& dst, size_t i) {
+            const auto& b = boxes[i];
+            composite_bgra_premul(dst.data(), W, H, SDL_FRect{float(b.x), float(b.y), float(b.w), float(b.h)},
+                                  glass.data(), b.w, b.h);
+        };
+        std::vector<uint8_t> full = frame;
+        for (size_t i = 0; i < boxes.size(); ++i) blend(full, i);
+        std::vector<uint8_t> part = full;
+        for (int round = 0; round < 20; ++round) {
+            std::vector<PixelRect> rects{{3, 3, 2, 2}};
+            const auto touched = restore_overlays(rects, boxes, W, H);
+            check(touched == std::vector<size_t>({0, 1}), "a touched overlay takes the ones it overlaps along");
+            blit_bgra_rects(part.data(), W, H, frame.data(), W, H, rects);
+            for (size_t i : touched) blend(part, i);
+        }
+        check(part == full, "20 partial updates under overlays equal one full redraw");
+    }
+
     // 7. Fullscreen & async resize race invariants.
     check(!resize_rejected_by_app(1920, 1080, 1920, 1053, 1920, 1084),
           "fullscreen height clamped by macOS menu bar (1053 vs 1080) must NOT float window");
@@ -251,6 +316,79 @@ int main() {
           "true 2x Retina frame (1890x2068 for 945x1034) infers density 2.0");
     check(infer_frame_density(945, 1034, 945, 1034, 2.0) == 1.0,
           "true 1x frame (945x1034 for 945x1034) infers density 1.0");
+
+    // 9. Pointer routing with inline menus and sheets.
+    {
+        setenv("SDL_VIDEO_DRIVER", "dummy", 1);
+        setenv("LSM_RENDERER", "software", 1);
+        SdlPresenter p;
+        std::string err;
+        check(p.init(err), "presenter starts on SDL's dummy driver");
+        p.attach(&st);
+        GuestWindow doc{.wid=1, .pid=7, .z=0, .x=0, .y=40, .w=600, .h=400, .independent=true};
+        GuestWindow bar_menu{.wid=2, .pid=7, .z=1, .x=200, .y=42, .w=100, .h=120, .parent=1, .kind=WindowKind::Menu, .independent=true};
+        StreamerTestPeer::put_win(st, doc);
+        PresenterTestPeer::show(p, doc);
+        PresenterTestPeer::show(p, bar_menu);
+        check(PresenterTestPeer::target(p, 1, 250, 20) == 2 && PresenterTestPeer::target(p, 1, 400, 20) == 1,
+              "an inline menu takes the pointer, the window beside it keeps it");
+        check(PresenterTestPeer::hit(p, 1, 250, 3) == SDL_HITTEST_NORMAL &&
+              PresenterTestPeer::hit(p, 1, 400, 3) == SDL_HITTEST_RESIZE_TOP,
+              "a menu over the window's edge is clicked, not resized");
+        PresenterTestPeer::dismiss(p, 2);
+        PresenterTestPeer::patch(p, 2, {5, 5, 1, 1}, 9);
+        check(PresenterTestPeer::kept(p, 2, 5, 5) == 9, "a dismissed menu keeps its frame current");
+        p.destroy(2);
+
+        GuestWindow save{.wid=3, .pid=7, .z=2, .x=100, .y=100, .w=300, .h=200, .parent=1, .kind=WindowKind::Dialog, .independent=true, .modal=true};
+        GuestWindow format{.wid=4, .pid=7, .z=3, .x=350, .y=200, .w=100, .h=80, .parent=3, .kind=WindowKind::Menu, .independent=true};
+        GuestWindow behind{.wid=5, .pid=7, .z=1, .x=450, .y=300, .w=80, .h=80, .parent=1, .kind=WindowKind::Menu, .independent=true};
+        for (const auto& g : {save, format, behind}) PresenterTestPeer::show(p, g);
+        check(PresenterTestPeer::target(p, 1, 360, 170) == 4 && PresenterTestPeer::target(p, 1, 430, 170) == 4,
+              "a sheet's own menu gets clicks, over the sheet and beside it");
+        check(PresenterTestPeer::target(p, 1, 150, 100) == 3, "the sheet gets its own clicks");
+        check(PresenterTestPeer::target(p, 1, 20, 300) == 0 && PresenterTestPeer::target(p, 1, 470, 290) == 0,
+              "the window behind a sheet, and its menus, stay blocked");
+    }
+
+    // 10. Desktop crop: panels keep their title bar, strips are no parents, odd screens don't crash.
+    {
+        Streamer crop(out, "lsm-test", 2222, CaptureMode::DesktopCrop);
+        StreamerTestPeer::list(crop, "1|7|0|0|40|900|700|B|b;2|7|0|0|715|631|25|B|b;3|7|3|300|300|80|80|B|b;4|7|8|100|100|400|300|B|b");
+        check(StreamerTestPeer::win(crop, 2).embedded, "status strip is embedded");
+        check(crop.hit_test(4, 200, 20) == Streamer::Hit::Chrome, "an Open panel keeps its title bar");
+        StreamerTestPeer::list(crop, "1|7|0|0|40|900|700|B|b;2|7|0|0|715|631|25|B|b;3|7|3|300|300|80|80|B|b");
+        check(StreamerTestPeer::win(crop, 3).parent == 1 && StreamerTestPeer::win(crop, 3).embedded,
+              "a badge belongs to the browser, not to its status strip");
+        StreamerTestPeer::set_screen(crop, 150, 1080);
+        check(!crop.resize_floating(1, 500, 500), "a screen narrower than the smallest window resizes nothing");
+    }
+
+    // 11. Hyprland discovery: a live instance counts, but not from inside another desktop.
+    {
+        namespace fs = std::filesystem;
+        const fs::path rt = fs::temp_directory_path() / ("lsm-hypr-" + std::to_string(getpid()));
+        fs::create_directories(rt / "hypr/live");
+        const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        sockaddr_un a{};
+        a.sun_family = AF_UNIX;
+        const std::string path = (rt / "hypr/live/.socket2.sock").string();
+        check(path.size() < sizeof(a.sun_path), "socket path fits");
+        std::copy(path.begin(), path.end(), a.sun_path);
+        check(fd >= 0 && bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0 && listen(fd, 0) == 0, "listener");
+        setenv("XDG_RUNTIME_DIR", rt.c_str(), 1);
+        unsetenv("HYPRLAND_INSTANCE_SIGNATURE");
+        setenv("XDG_CURRENT_DESKTOP", "KDE", 1);
+        check(hyprland_signature().empty(), "KDE does not adopt a nested Hyprland");
+        setenv("XDG_CURRENT_DESKTOP", "Hyprland", 1);
+        // Nobody accepts: from the second call on the queue is full and connect says EAGAIN.
+        for (int i = 0; i < 4; ++i) check(hyprland_signature() == "live", "a busy instance is still alive");
+        close(fd);
+        unsetenv("HYPRLAND_INSTANCE_SIGNATURE");
+        check(hyprland_signature().empty(), "a dead socket is no instance");
+        std::error_code ec;
+        fs::remove_all(rt, ec);
+    }
 
     std::cout << "host_invariants: all checks passed\n";
     return 0;

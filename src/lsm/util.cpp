@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -162,7 +163,7 @@ bool hypr_socket_live(const std::string& path) {
     a.sun_family = AF_UNIX;
     std::memcpy(a.sun_path, path.c_str(), path.size() + 1);
     const int rc = ::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a));
-    const bool ok = rc == 0 || errno == EINPROGRESS;
+    const bool ok = rc == 0 || errno == EAGAIN;   // EAGAIN: alive, its accept queue is full
     ::close(fd);
     return ok;
 }
@@ -174,6 +175,12 @@ std::string hyprland_signature() {
     const std::string base = std::string(rt) + "/hypr";
     if (const char* sig = std::getenv("HYPRLAND_INSTANCE_SIGNATURE"); sig && *sig) {
         if (hypr_socket_live(base + "/" + sig + "/.socket2.sock")) return sig;
+    }
+    // Another desktop's session can have a nested Hyprland running: that one isn't ours.
+    if (const char* desktop = std::getenv("XDG_CURRENT_DESKTOP"); desktop && *desktop) {
+        std::string d = desktop;
+        for (char& c : d) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (d.find("hyprland") == std::string::npos) return {};
     }
     std::error_code ec;
     if (!fs::is_directory(base, ec)) return {};

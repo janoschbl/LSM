@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <filesystem>
 #include <cmath>
 #include <csignal>
@@ -245,6 +246,35 @@ void blit_bgra_rects(uint8_t* dst, int dst_w, int dst_h, const uint8_t* src, int
     }
 }
 
+std::vector<size_t> restore_overlays(std::vector<PixelRect>& rects, const std::vector<PixelRect>& boxes,
+                                     int max_w, int max_h) {
+    std::vector<bool> touched(boxes.size(), false);
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (size_t i = 0; i < boxes.size(); ++i) {
+            if (touched[i] || std::none_of(rects.begin(), rects.end(),
+                                           [&](const PixelRect& r) { return rects_intersect(r, boxes[i]); })) continue;
+            touched[i] = grew = true;
+            rects = union_dirty_rects(rects, {boxes[i]}, max_w, max_h);
+        }
+    }
+    std::vector<size_t> out;
+    for (size_t i = 0; i < boxes.size(); ++i) if (touched[i]) out.push_back(i);
+    return out;
+}
+
+bool rect_opaque(const uint8_t* bgra, int w, int h, const PixelRect& r) {
+    const int x0 = std::max(0, r.x), y0 = std::max(0, r.y);
+    const int x1 = std::min(w, r.x + r.w), y1 = std::min(h, r.y + r.h);
+    for (int y = y0; y < y1; ++y) {
+        const uint8_t* row = bgra + size_t(y) * size_t(w) * 4;
+        uint8_t all = 255;
+        for (int x = x0; x < x1; ++x) all &= row[size_t(x) * 4 + 3];
+        if (all != 255) return false;
+    }
+    return true;
+}
+
 PixelRect compute_opaque_rect(bool is_normal, int win_w, int win_h, int pw, int ph,
                               const SDL_FRect& dst, const uint8_t* bgra_mem) {
     if (!is_normal || !bgra_mem || win_w <= 40 || win_h <= 40 || pw < 1 || ph < 1 ||
@@ -257,18 +287,10 @@ PixelRect compute_opaque_rect(bool is_normal, int win_w, int win_h, int pw, int 
     const int lx1 = std::min(win_w, int(std::floor((dst.x + dst.w) / sx)) - inset);
     const int ly1 = std::min(win_h, int(std::floor((dst.y + dst.h) / sy)) - inset);
     if (lx1 <= lx0 || ly1 <= ly0) return {};
-    auto opaque_px = [&](int lx, int ly) {
-        const int px = std::clamp(int(std::lround(lx * sx)), 0, pw - 1);
-        const int py = std::clamp(int(std::lround(ly * sy)), 0, ph - 1);
-        return bgra_mem[(size_t(py) * size_t(pw) + size_t(px)) * 4 + 3] == 255;
-    };
-    const int mx = (lx0 + lx1) / 2, my = (ly0 + ly1) / 2;
-    if (!opaque_px(lx0, ly0) || !opaque_px(lx1 - 1, ly0) ||
-        !opaque_px(lx0, ly1 - 1) || !opaque_px(lx1 - 1, ly1 - 1) ||
-        !opaque_px(mx, ly0) || !opaque_px(mx, ly1 - 1) ||
-        !opaque_px(lx0, my) || !opaque_px(lx1 - 1, my)) {
-        return {};
-    }
+    // Every pixel counts: a wrong hint makes the compositor skip what is behind a see-through part.
+    const int px0 = int(std::floor(lx0 * sx)), py0 = int(std::floor(ly0 * sy));
+    const PixelRect area{px0, py0, int(std::ceil(lx1 * sx)) - px0, int(std::ceil(ly1 * sy)) - py0};
+    if (!rect_opaque(bgra_mem, pw, ph, area)) return {};
     return {lx0, ly0, lx1 - lx0, ly1 - ly0};
 }
 
@@ -396,6 +418,9 @@ bool SdlPresenter::ensure_wl_shm(SDL_Window* win) {
     WlBindTargets targets;
     wl_registry_add_listener(g->reg, &kWlRegListener, &targets);
     wl_display_roundtrip(dpy);
+    // `targets` ends with this function; a later global (a monitor plugged in) must not reach it.
+    wl_registry_destroy(g->reg);
+    g->reg = nullptr;
     g->shm = targets.shm;
     g->compositor = targets.compositor;
     if (!g->shm) return false;
@@ -416,6 +441,7 @@ void SdlPresenter::redraw_wl_shm(HostWin& hw, const std::vector<PixelRect>* dirt
     if (!surf) surf = hw.shm->surf;
     if (!surf) return;
     hw.shm->surf = surf;
+    wl_display_dispatch_pending(wl_shm_->dpy);   // buffer releases; before reading the size it may change
     int w = 0, h = 0, pw = 0, ph = 0;
     if (!SDL_GetWindowSize(hw.win, &w, &h) || w < 1 || h < 1 ||
         !SDL_GetWindowSizeInPixels(hw.win, &pw, &ph) || pw < 1 || ph < 1) return;
@@ -425,21 +451,52 @@ void SdlPresenter::redraw_wl_shm(HostWin& hw, const std::vector<PixelRect>* dirt
         const float sx = float(pw) / w, sy = float(ph) / h;
         dst = {dst.x * sx, dst.y * sy, dst.w * sx, dst.h * sy};
     }
-    wl_display_dispatch_pending(wl_shm_->dpy);
     const int idx = !hw.shm->slots[0].busy ? 0 : (!hw.shm->slots[1].busy ? 1 : 0);
     auto& slot = hw.shm->slots[idx];
     auto& other = hw.shm->slots[1 - idx];
     if (slot.busy || !slot.buf || slot.w != pw || slot.h != ph) {
-        if (!slot.alloc(wl_shm_->shm, pw, ph)) return;
+        if (!slot.alloc(wl_shm_->shm, pw, ph)) {
+            other.full_dirty = true;   // it never heard of these regions
+            log_line("sdl", "no " + std::to_string(pw) + "x" + std::to_string(ph) + " wl_shm buffer: " + std::strerror(errno));
+            return;
+        }
     }
 
     const bool one_to_one = int(std::lround(dst.x)) == 0 && int(std::lround(dst.y)) == 0 &&
                             int(std::lround(dst.w)) == pw && int(std::lround(dst.h)) == ph &&
                             hw.tw == pw && hw.th == ph;
     const bool partial = dirty && !dirty->empty() && one_to_one && !slot.full_dirty;
-    std::vector<PixelRect> copy_rects;
+    // What is blended over the frame, back to front: the traffic lights, then the inline windows.
+    LightsImage lights;
+    std::vector<const HostWin*> layers;
+    std::vector<SDL_FRect> bounds;
+    std::vector<PixelRect> boxes;
+    if (hw.g.independent && hw.g.w > 0 && hw.g.h > 0) {
+        const float sx = dst.w / hw.g.w, sy = dst.h / hw.g.h;
+        if (hw.g.buttons.size() == 3 && hw.g.normal()) {
+            const bool active = SDL_GetWindowFlags(hw.win) & SDL_WINDOW_INPUT_FOCUS;
+            lights = render_lights(hw.g.buttons, dst, sx, sy, hw.chrome_bg, active, hw.lights_hot);
+        }
+        for (const auto& [id, layer] : wins_)
+            if (layer.inline_root == hw.g.wid && !layer.dismissed && layer.tw > 0 && layer.th > 0 &&
+                layer.shm_px.size() >= size_t(layer.tw) * size_t(layer.th) * 4 &&
+                layer.g.w > 0 && layer.g.h > 0) layers.push_back(&layer);
+        std::sort(layers.begin(), layers.end(), [](const HostWin* a, const HostWin* b) { return a->g.z < b->g.z; });
+    }
+    boxes.push_back({lights.ox, lights.oy, lights.W, lights.H});
+    for (const HostWin* layer : layers) {
+        const auto rect = inline_rect(*layer);
+        const double sx = dst.w / hw.g.w, sy = dst.h / hw.g.h;
+        const SDL_FRect b{float(dst.x + rect.x * sx), float(dst.y + rect.y * sy),
+                          float(rect.w * sx), float(rect.h * sy)};
+        bounds.push_back(b);
+        boxes.push_back({int(std::lround(b.x)), int(std::lround(b.y)), int(std::lround(b.w)), int(std::lround(b.h))});
+    }
+
+    std::vector<size_t> blend;   // indices into boxes
     if (partial) {
-        copy_rects = union_dirty_rects(slot.last_dirty, *dirty, pw, ph);
+        std::vector<PixelRect> copy_rects = union_dirty_rects(slot.last_dirty, *dirty, pw, ph);
+        blend = restore_overlays(copy_rects, boxes, pw, ph);
         blit_bgra_rects(slot.mem, pw, ph, hw.shm_px.data(), hw.tw, hw.th, copy_rects);
         if (!other.full_dirty) {
             if (other.last_dirty.size() + dirty->size() > 32) {
@@ -451,59 +508,30 @@ void SdlPresenter::redraw_wl_shm(HostWin& hw, const std::vector<PixelRect>* dirt
         }
     } else {
         blit_bgra_copy(slot.mem, pw, ph, dst, hw.shm_px.data(), hw.tw, hw.th);
+        for (size_t i = 0; i < boxes.size(); ++i) blend.push_back(i);
         other.full_dirty = true;
         other.last_dirty.clear();
     }
     slot.full_dirty = false;
     slot.last_dirty.clear();
 
-    auto touches_copy = [&](const PixelRect& box) {
-        if (!partial) return true;
-        for (const auto& r : copy_rects)
-            if (rects_intersect(r, box)) return true;
-        return false;
-    };
-
-    if (hw.g.independent && hw.g.w > 0 && hw.g.h > 0) {
-        const auto& b = hw.g.buttons;
-        if (b.size() == 3 && hw.g.normal()) {
-            const float sx = dst.w / hw.g.w, sy = dst.h / hw.g.h;
-            const float cy = (b[0].y + b[0].h / 2.0f), half = 11.0f;
-            const PixelRect pill_box{
-                int(std::floor(dst.x + (b[0].x - 10) * sx)) - 2,
-                int(std::floor(dst.y + (cy - half) * sy)) - 2,
-                int(std::ceil((b[2].x + b[2].w + 20 - b[0].x) * sx)) + 6,
-                int(std::ceil(2 * half * sy)) + 6
-            };
-            if (touches_copy(pill_box)) {
-                const bool active = SDL_GetWindowFlags(hw.win) & SDL_WINDOW_INPUT_FOCUS;
-                const LightsImage img = render_lights(b, dst, sx, sy, hw.chrome_bg, active, hw.lights_hot);
-                if (img.W > 0 && img.H > 0)
-                    composite_bgra_straight(slot.mem, pw, ph, img.ox, img.oy, img.px.data(), img.W, img.H);
-            }
-        }
-        std::vector<const HostWin*> layers;
-        for (const auto& [id, layer] : wins_)
-            if (layer.inline_root == hw.g.wid && !layer.dismissed && layer.tw > 0 && layer.th > 0 &&
-                layer.shm_px.size() >= size_t(layer.tw) * size_t(layer.th) * 4 &&
-                layer.g.w > 0 && layer.g.h > 0) layers.push_back(&layer);
-        std::sort(layers.begin(), layers.end(), [](const HostWin* a, const HostWin* b) { return a->g.z < b->g.z; });
-        const double sx = dst.w / hw.g.w, sy = dst.h / hw.g.h;
-        for (const HostWin* layer : layers) {
-            const auto rect = inline_rect(*layer);
-            const SDL_FRect bounds{float(dst.x + rect.x * sx), float(dst.y + rect.y * sy),
-                                   float(rect.w * sx), float(rect.h * sy)};
-            const PixelRect box{int(std::floor(bounds.x)), int(std::floor(bounds.y)),
-                                int(std::ceil(bounds.w)) + 1, int(std::ceil(bounds.h)) + 1};
-            if (touches_copy(box))
-                composite_bgra_premul(slot.mem, pw, ph, bounds, layer->shm_px.data(), layer->tw, layer->th);
+    for (size_t i : blend) {
+        if (i == 0) {
+            if (lights.W > 0 && lights.H > 0)
+                composite_bgra_straight(slot.mem, pw, ph, lights.ox, lights.oy, lights.px.data(), lights.W, lights.H);
+        } else {
+            const HostWin& layer = *layers[i - 1];
+            composite_bgra_premul(slot.mem, pw, ph, bounds[i - 1], layer.shm_px.data(), layer.tw, layer.th);
         }
     }
 
     // Update or clear the Wayland opaque region strictly from the actual rendered `dst` rect
     // (inset 18px to keep rounded corners transparent). Explicitly clears with nullptr whenever
     // the surface becomes transparent/pillarboxed so Hyprland never paints solid black margins.
-    if (wl_shm_->compositor && !partial) {
+    bool check_opaque = !partial;
+    if (partial && hw.shm->opaque_rect.w > 0)
+        for (const auto& r : *dirty) check_opaque |= !rect_opaque(slot.mem, pw, ph, r);
+    if (wl_shm_->compositor && check_opaque) {
         const PixelRect want = compute_opaque_rect(hw.g.normal(), w, h, pw, ph, dst, slot.mem);
         const PixelRect& cur = hw.shm->opaque_rect;
         if (want.x != cur.x || want.y != cur.y || want.w != cur.w || want.h != cur.h) {
@@ -801,6 +829,10 @@ SDL_HitTestResult SdlPresenter::hit_cb(SDL_Window* win, const SDL_Point* pt, voi
     uint32_t wid = self->wid_of(SDL_GetWindowID(win));
     if (self->modal_target(wid) != wid || (self->chrome_press_ && self->chrome_press_->wid == wid))
         return SDL_HITTEST_NORMAL;
+    // An inline menu over the title bar or an edge takes the click; SDL would start a move there.
+    uint32_t top = wid;
+    double tx = pt->x, ty = pt->y;
+    if (self->pointer_target(top, tx, ty) && top != wid) return SDL_HITTEST_NORMAL;
     const auto it = self->wins_.find(wid);
     if (it != self->wins_.end() && it->second.g.independent && it->second.g.normal() && !it->second.tiled &&
         !it->second.g.is_setup_assistant()) {
@@ -873,7 +905,8 @@ void SdlPresenter::do_upsert(const GuestWindow& g, double scale) {
             if (dirty) redraw(wins_.at(inline_root));
             return;
         }
-        if (hw.g.title != g.title && hw.shown && !hw.addr_pending) SDL_SetWindowTitle(hw.win, title.c_str());
+        // Tiled mode: Hyprland's rules need the lsm- title until the window is mapped.
+        if (hw.g.title != g.title && (hw.shown || !tiling_) && !hw.addr_pending) SDL_SetWindowTitle(hw.win, title.c_str());
         hw.scale = scale;
         if ((!g.independent && !hw.tiled) || (g.independent && !g.normal() && (hw.g.w != g.w || hw.g.h != g.h))) resize(hw, w, h);
         if (hw.popup) {
@@ -912,7 +945,12 @@ void SdlPresenter::do_upsert(const GuestWindow& g, double scale) {
             redraw(hw);
         }
         if (undismissed && hw.win && hw.shown) {
-            SDL_ShowWindow(hw.win);
+            if (!SDL_ShowWindow(hw.win)) {
+                log_line("sdl", std::string("show window: ") + SDL_GetError());
+                hw.dismissed = true;   // try again with a later update
+                hw.dismissed_ms = now_ms();
+                return;
+            }
 #ifdef LSM_HAVE_WAYLAND_SHM
             if (hw.shm && wl_shm_ && wl_shm_->dpy) wl_display_roundtrip(wl_shm_->dpy);
 #endif
@@ -946,12 +984,13 @@ void SdlPresenter::do_upsert(const GuestWindow& g, double scale) {
         std::tie(hw.popup_x, hw.popup_y) = popup_position(anc->second, g, scale);
         auto flags = SDL_WINDOW_TRANSPARENT | SDL_WINDOW_HIDDEN;
         if (g.independent) flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
-        // Tooltip & Suggestion use passive SDL_WINDOW_TOOLTIP | SDL_WINDOW_NOT_FOCUSABLE
-        // (empty Wayland input region, never steals focus or fires synthetic Esc).
-        // Interactive menus/submenus use SDL_WINDOW_POPUP_MENU | SDL_WINDOW_NOT_FOCUSABLE:
+        // Tooltips use passive SDL_WINDOW_TOOLTIP | SDL_WINDOW_NOT_FOCUSABLE (empty Wayland
+        // input region, never steals focus or fires synthetic Esc).
+        // Suggestions (completion lists, popovers) take clicks, so like menus/submenus they use
+        // SDL_WINDOW_POPUP_MENU | SDL_WINDOW_NOT_FOCUSABLE:
         // SDL3 Wayland creates a non-grabbing xdg_popup with an active mouse input region
         // while avoiding SetKeyboardFocus/FOCUS_LOST churn on the parent window.
-        if (g.kind == WindowKind::Tooltip || g.kind == WindowKind::Suggestion) {
+        if (g.kind == WindowKind::Tooltip) {
             flags |= SDL_WINDOW_TOOLTIP | SDL_WINDOW_NOT_FOCUSABLE;
         } else {
             flags |= SDL_WINDOW_POPUP_MENU;
@@ -987,7 +1026,8 @@ void SdlPresenter::do_upsert(const GuestWindow& g, double scale) {
 #endif
     if (!hw.shm) {
         std::string chosen_renderer;
-        hw.ren = create_best_renderer(hw.win, renderer_name_, &chosen_renderer);
+        // "wl_shm" is LSM's own path, not an SDL renderer.
+        hw.ren = create_best_renderer(hw.win, renderer_name_ == "wl_shm" ? "software" : renderer_name_, &chosen_renderer);
         if (!hw.ren) { log_line("sdl", std::string("renderer: ") + SDL_GetError()); SDL_DestroyWindow(hw.win); return; }
         if (!renderer_logged_) {
             renderer_logged_ = true;
@@ -1108,7 +1148,7 @@ void SdlPresenter::do_present_rects(uint32_t wid, int w, int h, const std::vecto
     }
     HostWin& hw = it->second;
     // Without the frame these regions change, wait for the next whole one.
-    if (hw.dismissed || !hw.has_frame() || hw.tw != w || hw.th != h) return;
+    if (!hw.has_frame() || hw.tw != w || hw.th != h) return;
     if (!hw.shm_px.empty()) {
         patch(hw.shm_px, w, rects, px);
     } else {
@@ -1127,7 +1167,7 @@ void SdlPresenter::do_present_rects(uint32_t wid, int w, int h, const std::vecto
             hw.frame_h = hw.g.h;
         }
     }
-    if (hw.shown) {
+    if (hw.shown && !hw.dismissed) {
         if (!hw.inline_root) {
             redraw(hw, &rects);
         } else {
@@ -1162,7 +1202,6 @@ void SdlPresenter::do_present(uint32_t wid, int w, int h, std::vector<uint8_t>&&
         return;
     }
     HostWin& hw = it->second;
-    if (hw.dismissed) return;
     HostWin& root = hw.inline_root ? wins_.at(hw.inline_root) : hw;
     if (root.shm) {
         const bool resized = hw.tw != w || hw.th != h;
@@ -1216,6 +1255,8 @@ void SdlPresenter::do_present(uint32_t wid, int w, int h, std::vector<uint8_t>&&
             hw.edge = SDL_HITTEST_NORMAL;
         }
     }
+    // The guest only sends changes from here on, so a hidden menu keeps its frame current too.
+    if (hw.dismissed) return;
     if (hw.inline_root) {
         hw.shown = true;
         redraw(root);
@@ -1585,25 +1626,23 @@ uint32_t SdlPresenter::modal_target(uint32_t wid) const {
 
 bool SdlPresenter::pointer_target(uint32_t& wid, double& x, double& y) const {
     const bool inside = logical_point(wid, x, y);
-    const auto target = modal_target(wid);
-    if (target != wid) {
-        wid = target;
-        const auto& layer = wins_.at(wid);
-        if (inside && layer.has_frame() && layer.g.w > 0 && layer.g.h > 0 &&
-            inline_rect(layer).to_local(layer.g, x, y)) return true;
-        x = y = -1;
+    const auto modal = modal_target(wid);
+    // A modal sheet blocks the window behind it, but not the menus the sheet itself opened.
+    auto reachable = [&](const HostWin& layer) {
+        if (modal == wid) return true;
+        for (auto up = wins_.find(layer.parent); up != wins_.end(); up = wins_.find(up->second.parent))
+            if (up->first == modal) return true;
         return false;
-    }
-    if (!inside) return false;
+    };
     // Hit-test inline menus / nested submenus front-to-back so hover and clicks land
     // on the topmost menu layer while clicks outside pass straight through to the parent.
     uint32_t hit_id = 0;
     int hit_z = -1;
     double hit_x = x, hit_y = y;
-    for (const auto& [id, layer] : wins_) {
+    if (inside) for (const auto& [id, layer] : wins_) {
         if (layer.inline_root != wid || layer.dismissed || !layer.has_frame() || layer.g.z < hit_z ||
             layer.g.kind == WindowKind::Tooltip || layer.g.kind == WindowKind::Overlay ||
-            layer.g.w <= 0 || layer.g.h <= 0) continue;
+            layer.g.w <= 0 || layer.g.h <= 0 || !reachable(layer)) continue;
         double lx = x, ly = y;
         if (inline_rect(layer).to_local(layer.g, lx, ly)) {
             hit_id = id;
@@ -1616,8 +1655,15 @@ bool SdlPresenter::pointer_target(uint32_t& wid, double& x, double& y) const {
         wid = hit_id;
         x = hit_x;
         y = hit_y;
+        return true;
     }
-    return true;
+    if (modal == wid) return inside;
+    wid = modal;
+    const auto& layer = wins_.at(wid);
+    if (inside && layer.has_frame() && layer.g.w > 0 && layer.g.h > 0 &&
+        inline_rect(layer).to_local(layer.g, x, y)) return true;
+    x = y = -1;
+    return false;
 }
 
 void SdlPresenter::flush_resizes() {
