@@ -237,9 +237,10 @@ void SdlPresenter::wl_clipboard_watcher() {
     while (!wl_watch_stop_.load()) {
         Proc p;
         // One base64 line per Wayland clipboard change; works even while LSM is unfocused via
-        // zwlr_data_control_v1 / ext-data-control-v1.
+        // zwlr_data_control_v1 / ext-data-control-v1. Entries a password manager marked as secret
+        // are left alone here; they still sync once an LSM window has the keyboard focus.
         if (!spawn({"wl-paste", "--no-newline", "--watch", "sh", "-c",
-                    R"SH(types=$(wl-paste --list-types 2>/dev/null); if printf '%s
+                    R"SH(types=$(wl-paste --list-types 2>/dev/null); case "$types" in *x-kde-passwordManagerHint*) exit 0;; esac; if printf '%s
 ' "$types" | grep -qxE 'text/plain(;charset=utf-8)?'; then printf 'T:'; wl-paste --no-newline --type text/plain 2>/dev/null | head -c 1000001 | base64 -w0; echo; elif printf '%s
 ' "$types" | grep -qx 'image/png'; then printf 'I:'; wl-paste --type image/png 2>/dev/null | head -c 16777217 | base64 -w0; echo; fi)SH"}, p)) {
             sleep_ms(1000);

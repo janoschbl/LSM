@@ -12,6 +12,7 @@
 namespace lsm::lnx {
 namespace {
 constexpr char kDisconnected[] = "\x01";
+constexpr char kLost[] = "LOST";   // sent to the guest, no answer in time: it may still act on it
 
 std::string key_event(const std::string& code, bool down) {
     return std::string("{\"type\":\"key\",\"data\":{\"down\":") + (down ? "true" : "false") +
@@ -73,7 +74,8 @@ GuestReplyAction classify_guest_key_reply(const std::string& reply) {
 }
 
 GuestReplyAction classify_guest_pointer_reply(const std::string& reply) {
-    return reply == "OK" ? GuestReplyAction::Done : GuestReplyAction::FallbackQmp;
+    if (reply == "OK") return GuestReplyAction::Done;
+    return reply == kLost ? GuestReplyAction::Reject : GuestReplyAction::FallbackQmp;
 }
 
 std::string Streamer::capture_error() const {
@@ -364,9 +366,13 @@ void Streamer::independent_input() {
         if (count) ++asked_;
         if (!ensure_relay()) return std::string();
         std::string reply;
-        if (!relay->send(command) || !relay->line(reply, running_, 750, 128)) {
+        if (!relay->send(command)) {
             drop_relay();
             return std::string();
+        }
+        if (!relay->line(reply, running_, 750, 128)) {
+            drop_relay();
+            return std::string(kLost);
         }
         last_input_ms_.store(now_ms());
         return reply;
@@ -467,7 +473,9 @@ void Streamer::independent_input() {
                         }
                     }
                     const auto action = classify_guest_key_reply(reply);
-                    if (action == GuestReplyAction::Done) {
+                    // A lost press may still land: sending it over QMP too would type it twice. Keep
+                    // it as held, so the key-up reconnects and releases it.
+                    if (action == GuestReplyAction::Done || reply == kLost) {
                         guest_keys.insert(event.code);
                         continue;
                     }
@@ -533,20 +541,20 @@ void Streamer::independent_input() {
                 if (!buttons.contains(event.button)) continue;
             } else if (event.down && guest_events_supported_.load() && protocol_.load() >= 2) {
                 const std::string reply = request(format_guest_button(event.wid, event.x, event.y, event.button, true));
-                if (classify_guest_pointer_reply(reply) == GuestReplyAction::Done) {
+                if (classify_guest_pointer_reply(reply) != GuestReplyAction::FallbackQmp) {
                     guest_buttons.insert(event.button);
                     continue;
                 }
             }
         } else if (event.kind == Input::Wheel && guest_events_supported_.load() && protocol_.load() >= 2) {
             const std::string reply = request(format_guest_scroll(event.wid, event.x, event.y, event.dx_px, event.dy_px));
-            if (classify_guest_pointer_reply(reply) == GuestReplyAction::Done) continue;
+            if (classify_guest_pointer_reply(reply) != GuestReplyAction::FallbackQmp) continue;
         } else if (event.kind == Input::Move && guest_events_supported_.load() && protocol_.load() >= 2) {
             const bool active = keyboard_target(event.wid) || !guest_buttons.empty() ||
                                 !buttons.empty() || (now_ms() - last_focus_ms < 500);
             if (!active) continue;
             const std::string reply = request(format_guest_move(event.wid, event.x, event.y));
-            if (classify_guest_pointer_reply(reply) == GuestReplyAction::Done) continue;
+            if (classify_guest_pointer_reply(reply) != GuestReplyAction::FallbackQmp) continue;
         }
 
         int gx = 0, gy = 0;

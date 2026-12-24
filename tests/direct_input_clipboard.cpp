@@ -95,6 +95,9 @@ int main() {
           classify_guest_pointer_reply("NO") == GuestReplyAction::FallbackQmp &&
           classify_guest_pointer_reply("") == GuestReplyAction::FallbackQmp,
           "classify_guest_pointer_reply falls back to QMP on SEC/NO/empty");
+    check(classify_guest_key_reply("LOST") == GuestReplyAction::Reject &&
+          classify_guest_pointer_reply("LOST") == GuestReplyAction::Reject,
+          "input the guest may still act on is not sent again over QMP");
 
     // 5. Cursor shape mapping & clipboard PNG header parsing.
     check(cursor_shape_to_sdl("arrow") == SDL_SYSTEM_CURSOR_DEFAULT &&
