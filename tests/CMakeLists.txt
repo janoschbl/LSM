@@ -26,6 +26,11 @@ add_executable(lsm-capture-frame-test capture_frame.cpp)
 target_link_libraries(lsm-capture-frame-test PRIVATE lsm-capture-frame)
 add_test(NAME capture-frame COMMAND lsm-capture-frame-test)
 
+add_executable(lsm-vsock-mount-test vsock_mount.cpp)
+target_compile_options(lsm-vsock-mount-test PRIVATE -Wall -Wextra)
+target_link_libraries(lsm-vsock-mount-test PRIVATE lsmcore)
+add_test(NAME vsock-mount COMMAND lsm-vsock-mount-test)
+
 # Benchmarks against a running macOS runtime (not run by ctest).
 add_executable(lsm-capture-check bench/capture_check.cpp)
 target_compile_options(lsm-capture-check PRIVATE -Wall -Wextra)

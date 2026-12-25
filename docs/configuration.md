@@ -34,6 +34,7 @@ Set these variables in the terminal where you run `lsm run`.
 | `LSM_KEYBOARD=de` | Sets the macOS keyboard layout. Otherwise LSM reads `XKBLAYOUT` from `/etc/vconsole.conf`. |
 | `LSM_TILE_DEBUG=1` | Logs every window drag that tiling makes in macOS. |
 | `LSM_SKIP_SPACE_CHECK=1` | Lets setup start when the free-space check fails. |
+| `LSM_MOUNT_TRANSPORT=tcp` | Forces `lsm mount` to use plain SSH/TCP instead of the `AF_VSOCK` direct SFTP transport. |
 | `LSM_ROOT=/path` | Stores LSM's runtime state here instead of under `$XDG_DATA_HOME/lsm`, which is usually `~/.local/share/lsm`. |
 
 ## Coming from the WSM Linux port

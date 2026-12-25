@@ -42,6 +42,10 @@ contents:
   - src: ./share/lsm/lsm-prepare.sh
     dst: /usr/share/lsm/lsm-prepare.sh
     file_info: {mode: 0755}
+  # sshfs transport for `lsm mount`.
+  - src: ./share/lsm/lsm-vsock-sftp
+    dst: /usr/share/lsm/lsm-vsock-sftp
+    file_info: {mode: 0755}
   - src: ./share/lsm/lsm-guest
     dst: /usr/share/lsm/lsm-guest
     type: tree

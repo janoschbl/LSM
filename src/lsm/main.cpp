@@ -576,6 +576,8 @@ void usage() {
         "  lsm desktop <bundle> [name]    add a launcher entry for a Mac app (--remove takes it away)\n"
         "  lsm-launcher                   the LSM app: all of the above in a window\n"
         "  lsm shell [command]            shell (or one command) inside the runtime\n"
+        "  lsm mount [dir]                mount macOS home (~/MacHome) via AF_VSOCK or TCP sshfs\n"
+        "  lsm unmount [dir]              unmount macOS home\n"
         "  lsm screenshot <file.png>      the runtime's screen as a PNG (--json for agents)\n"
         "  lsm move <x> <y>               move the pointer in the runtime\n"
         "  lsm click <x> <y>              click in the runtime (--double, --button right)\n"
@@ -680,6 +682,52 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (cmd == "config") return cmd_config(rest);
+    if (cmd == "mount") {
+        if (rest.size() > 1 || (!rest.empty() && (rest[0].empty() || rest[0][0] == '-'))) {
+            std::cerr << "Usage: lsm mount [dir]\n";
+            return 2;
+        }
+        const std::string target = rest.empty() ? (std::string(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") + "/MacHome") : rest[0];
+        if (!ensure_running() || !ssh_ready(15000)) return 1;
+        std::error_code ec;
+        fs::create_directories(target, ec);
+        if (run({"mountpoint", "-q", target}, nullptr, 3000) == 0) {
+            std::cout << "already mounted at " << target << "\n";
+            return 0;
+        }
+        // Clean up any stale FUSE mount before remounting.
+        run({"fusermount3", "-u", target}, nullptr, 3000);
+        std::string out;
+        int rc = run(sshfs_mount_argv(kVm, target, kSshPort), &out, 15000);
+        if (rc == 0) {
+            std::cout << "mounted macOS home at " << target << "\n";
+        } else {
+            if (!out.empty()) std::cerr << out << (out.back() == '\n' ? "" : "\n");
+            else if (rc < 0) std::cerr << "sshfs is not installed; install sshfs first\n";
+            else std::cerr << "sshfs failed with exit " << rc << "\n";
+        }
+        return rc == 0 ? 0 : 1;
+    }
+    if (cmd == "unmount") {
+        if (rest.size() > 1 || (!rest.empty() && (rest[0].empty() || rest[0][0] == '-'))) {
+            std::cerr << "Usage: lsm unmount [dir]\n";
+            return 2;
+        }
+        const std::string target = rest.empty() ? (std::string(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") + "/MacHome") : rest[0];
+        if (run({"mountpoint", "-q", target}, nullptr, 3000) != 0) {
+            std::cerr << target << " is not mounted\n";
+            return 1;
+        }
+        std::string out;
+        int rc = run({"fusermount3", "-u", target}, &out, 5000);
+        if (rc != 0) {
+            out.clear();
+            rc = run({"fusermount3", "-uz", target}, &out, 5000);
+        }
+        if (rc == 0) std::cout << "unmounted " << target << "\n";
+        else if (!out.empty()) std::cerr << out << (out.back() == '\n' ? "" : "\n");
+        return rc == 0 ? 0 : 1;
+    }
     if (cmd == "disconnect") { std::string r; request("quit", r); return 0; }
     if (cmd == "pause") return cmd_pause();
     if (cmd == "stop") {

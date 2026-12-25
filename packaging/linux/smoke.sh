@@ -46,6 +46,8 @@ check_lsm() { # lsm_executable expected_guest_dir
     [[ $status == 1 ]] # No KVM or udmabuf in this container.
     grep -Fq "ok    reims-ctl ($scratch/test-reims-ctl)" <<< "$doctor"
     grep -Fq "ok    guest scripts ($guest)" <<< "$doctor"
+    # `lsm mount` silently falls back to TCP when its helper is not packaged.
+    [[ -x ${guest%/lsm-guest}/lsm-vsock-sftp && -x ${guest%/lsm-guest}/lsm-prepare.sh ]]
     "${env[@]}" "$lsm" desktop com.apple.Safari 'Safari'
     grep -Fq ' open com.apple.Safari' "$scratch/data/applications/lsm-com.apple.Safari.desktop"
     if "${env[@]}" "$lsm" desktop '../escape' 2>/dev/null; then echo 'desktop accepted a path' >&2; exit 1; fi
