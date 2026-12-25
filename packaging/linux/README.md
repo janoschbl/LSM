@@ -23,9 +23,3 @@ Build locally in a Debian 12 container (needs root inside it):
 GITHUB_SHA=$(git rev-parse HEAD) LSM_VERSION=0.1.0-alpha.0 bash packaging/linux/build.sh /tmp/lsm-dist
 bash packaging/linux/smoke.sh /tmp/lsm-dist
 ```
-
-Or run the Depot workflow from a working tree:
-
-```sh
-depot ci run --workflow .depot/workflows/linux-preview.yml
-```

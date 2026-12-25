@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <iostream>
 
+#include <array>
 #include <cstring>
 #include <random>
 
@@ -94,6 +95,48 @@ int main() {
             if (lz4) check(!region.decode(wire.substr(0, wire.size() - 1), out.data()), "truncated region rejected");
         }
         check(host == after, "regions rebuild the guest's frame");
+    }
+
+    // Odd tiled width (e.g. w=945, h=200 where 945*4 != 64-byte aligned stride) multi-region patch round-trip.
+    {
+        const int w = 945, h = 200;
+        std::vector<uint8_t> before(size_t(w) * h * 4, 0x20), after = before;
+        std::vector<std::array<int, 4>> rects = {
+            {0, 0, 945, 32},
+            {19, 64, 626, 96},
+            {913, 32, 32, 168},
+        };
+        std::vector<uint8_t> host = before;
+        RegionFrame rf;
+        check(rf.parse("R 67 945 200 3") && rf.w == w && rf.h == h && rf.count == 3, "odd-width R header");
+        for (const auto& rc : rects) {
+            const int rx = rc[0], ry = rc[1], rw = rc[2], rh = rc[3];
+            std::string rows(size_t(rw) * rh * 4, 0);
+            for (int y = 0; y < rh; ++y) {
+                for (int x = 0; x < rw; ++x) {
+                    const uint8_t b = uint8_t((rx + x) & 0xFF);
+                    const uint8_t g = uint8_t((ry + y) & 0xFF);
+                    const uint8_t r = uint8_t(((rx + x) ^ (ry + y)) & 0xFF);
+                    const size_t dst_off = (size_t(ry + y) * w + (rx + x)) * 4;
+                    const size_t src_off = (size_t(y) * rw + x) * 4;
+                    after[dst_off + 0] = b; after[dst_off + 1] = g; after[dst_off + 2] = r; after[dst_off + 3] = 255;
+                    rows[src_off + 0] = char(b); rows[src_off + 1] = char(g); rows[src_off + 2] = char(r); rows[src_off + 3] = char(255);
+                }
+            }
+            std::string packed(LZ4_compressBound(int(rows.size())), 0);
+            int psize = LZ4_compress_default(rows.data(), packed.data(), int(rows.size()), int(packed.size()));
+            const bool lz4 = psize > 0 && size_t(psize) < rows.size();
+            const std::string& wire = lz4 ? packed.substr(0, psize) : rows;
+            CaptureRegion cr;
+            const std::string line = std::to_string(rx) + " " + std::to_string(ry) + " " + std::to_string(rw) + " " +
+                                     std::to_string(rh) + " " + (lz4 ? "1 " : "0 ") + std::to_string(wire.size());
+            check(cr.parse(line, w, h), "odd-width region parse");
+            std::vector<uint8_t> out(size_t(rw) * rh * 4);
+            check(cr.decode(wire, out.data()), "odd-width region decode");
+            for (int y = 0; y < rh; ++y)
+                std::memcpy(&host[(size_t(ry + y) * w + rx) * 4], &out[size_t(y) * rw * 4], size_t(rw) * 4);
+        }
+        check(host == after, "odd-width 945px multi-region patch matches exact pixels");
     }
 
     // Random lines never pass as regions that leave the frame.

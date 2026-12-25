@@ -27,6 +27,8 @@ public:
     // Experimental (window-mode = tiled): Hyprland tiles the windows and macOS follows.
     void set_tiling(bool on) { tiling_ = on; }
     void set_inline_modals(bool on) { inline_modals_ = on; }
+    // Wayland: sync text and PNG through wl-clipboard, also while no LSM window has the focus.
+    void set_background_clipboard(bool on) { background_clipboard_ = on; }
 
     // Presenter (any thread)
     void upsert(const GuestWindow& g, double scale) override;
@@ -34,6 +36,8 @@ public:
     void present(uint32_t wid, int w, int h, std::vector<uint8_t>&& px) override;
     void present_rects(uint32_t wid, int w, int h, std::vector<PixelRect>&& rects, std::vector<uint8_t>&& px) override;
     void guest_clipboard(const std::string& text) override;
+    void guest_clipboard_png(const std::string& png) override;
+    void set_cursor(const std::string& shape) override;
     void arranged(uint32_t wid, bool fits) override;
 
     // Main thread: handles SDL events and queued work until quit() or a signal.
@@ -80,7 +84,7 @@ private:
         bool no_fit = false;         // tiling mode: macOS kept its own size once; don't float it again
     };
     struct Op {
-        enum Kind { Upsert, Destroy, Present, Clip, Addr, Fit, Floating } kind = Upsert;
+        enum Kind { Upsert, Destroy, Present, Clip, ClipPng, Cursor, Addr, Fit, Floating } kind = Upsert;
         GuestWindow g;
         double scale = 1;
         uint32_t wid = 0;
@@ -115,6 +119,10 @@ private:
     void hypr_events();
     void tile_sync();
     void kick_sync();
+    void wl_clipboard_writer();
+    void wl_clipboard_watcher();
+    void stop_wl_watcher();
+    void apply_cursor(const std::string& shape);
     void handle(const SDL_Event& e);
     uint32_t wid_of(SDL_WindowID id) const;
     static SDL_HitTestResult hit_cb(SDL_Window* win, const SDL_Point* pt, void* data);
@@ -128,7 +136,18 @@ private:
     std::map<uint32_t, HostWin> wins_;
     std::map<uint32_t, Op> pending_windows_, pending_frames_;            // by guest window id
     std::map<SDL_WindowID, uint32_t> by_sdl_;     // SDL window -> guest window id
-    std::string last_clip_;                        // set by us, from the guest
+    std::mutex clip_mu_;
+    ClipboardSync clip_sync_;                      // unified last synced text/PNG + self-echo tracking
+    std::condition_variable wl_clip_cv_;
+    std::optional<std::pair<std::string, std::string>> wl_clip_pending_;  // {mime, data}
+    bool wl_clip_stop_ = false;
+    std::atomic<bool> has_wl_copy_{false};
+    bool has_wl_paste_ = false;
+    std::thread wl_clip_write_t_, wl_clip_watch_t_;
+    std::atomic<bool> wl_watch_stop_{false};
+    std::atomic<int> wl_watch_pid_{-1};
+    std::map<SDL_SystemCursor, SDL_Cursor*> cursors_;
+    SDL_SystemCursor current_cursor_ = SDL_SYSTEM_CURSOR_DEFAULT;
     uint32_t pointer_win_ = 0;                     // guest window under the pointer
     struct ChromePress {
         uint32_t wid;
@@ -143,6 +162,7 @@ private:
 
     bool tiling_ = false;
     bool inline_modals_ = true;
+    bool background_clipboard_ = false;
     std::string renderer_name_;
     bool renderer_logged_ = false;
     bool use_wl_shm_ = false;
@@ -164,7 +184,9 @@ private:
 };
 
 // SDL scancode -> QEMU qcode (physical key). Ctrl acts as Command, like on Windows.
+const char* scancode_to_qcode(SDL_Scancode sc, bool korean_layout);
 const char* scancode_to_qcode(SDL_Scancode sc);
+SDL_SystemCursor cursor_shape_to_sdl(const std::string& shape);
 
 // 2D renderer auto-selection: avoids Mesa llvmpipe (150+ MB RSS, 12 idle threads) when no HW DRM GPU exists.
 bool is_software_drm_vendor(const std::string& vendor);
