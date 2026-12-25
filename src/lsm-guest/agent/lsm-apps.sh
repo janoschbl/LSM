@@ -27,7 +27,6 @@ function run(argv) {
       var id = str(b.bundleIdentifier);
       // The id becomes a host file name: keep to what bundle ids use.
       if (!id || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id) || seen[id]) continue;
-      seen[id] = true;
       var info = b.infoDictionary;
       if (!info || info.isNil()) continue;
       var name = str(info.objectForKey('CFBundleDisplayName')) || str(info.objectForKey('CFBundleName')) ||
@@ -61,6 +60,7 @@ function run(argv) {
       }
       var system = path.indexOf('/System/') === 0 ? 1 : 0;
       out.push('APP ' + [id, clean(name), clean(ver), clean(path), system, rendered, clean(cat)].join('\t'));
+      seen[id] = true;
     } catch (e) {
       // Skip a single malformed or unreadable bundle instead of aborting the whole catalog.
     }

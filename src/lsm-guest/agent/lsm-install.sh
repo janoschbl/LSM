@@ -15,12 +15,23 @@ work=$(mktemp -d /tmp/lsm-install.XXXXXX)
 marker="$work/.marker"; touch "$marker"; sleep 1
 mounts=()
 staged=()
+active_backup=""
+active_dst=""
 cleanup() {
+    if [[ -n "$active_backup" && -n "$active_dst" && ! -e "$active_dst" && ! -L "$active_dst" ]]; then
+        sudo mv "$active_backup" "$active_dst" 2>/dev/null || true
+    fi
+    active_backup=""; active_dst=""
     for m in $mounts; do hdiutil detach "$m" -force -quiet 2>/dev/null; done
-    for s in $staged; do [[ -e "$s" || -L "$s" ]] && sudo rm -rf "$s" 2>/dev/null; done
+    for s in $staged; do
+        if [[ -e "$s" || -L "$s" ]]; then sudo rm -rf "$s" 2>/dev/null; fi
+    done
     rm -rf "$work"
 }
 trap cleanup EXIT
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 stage() { echo "STAGE $*" >&2; }
 fail() { echo "ERROR $*" >&2; exit 1; }
 
@@ -42,11 +53,21 @@ install_app() {             # copy an .app bundle into /Applications
         backup="/Applications/.${name}.lsm-prev.$$.${RANDOM}"
         sudo rm -rf "$backup"
         sudo mv "$dst" "$backup" || fail "couldn't replace $name"
+        active_backup="$backup"
+        active_dst="$dst"
     fi
     if ! sudo mv "$tmp" "$dst"; then
-        [[ -n "$backup" ]] && sudo mv "$backup" "$dst" 2>/dev/null
+        if [[ -n "$backup" ]]; then
+            if sudo mv "$backup" "$dst"; then
+                active_backup=""; active_dst=""
+            else
+                active_backup=""; active_dst=""
+                fail "couldn't move $name into /Applications (previous version kept at $backup)"
+            fi
+        fi
         fail "couldn't move $name into /Applications"
     fi
+    active_backup=""; active_dst=""
     [[ -n "$backup" ]] && sudo rm -rf "$backup"
     installed+=("$dst")
 }
@@ -133,7 +154,10 @@ for a in ${(u)installed}; do
     [[ -z "$name" ]] && name=$(/usr/libexec/PlistBuddy -c "Print :CFBundleName" "$plist" 2>/dev/null)
     [[ -z "$name" ]] && name="${a:t:r}"
     ver=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$plist" 2>/dev/null)
-    [[ -z "$id" || ! "$id" =~ '^[A-Za-z0-9][A-Za-z0-9._-]*$' ]] && continue
+    if [[ -z "$id" || ! "$id" =~ '^[A-Za-z0-9][A-Za-z0-9._-]*$' ]]; then
+        echo "ERROR skipping ${a:t}: missing or invalid CFBundleIdentifier '$id'" >&2
+        continue
+    fi
     name="${name//$'\t'/ }"; name="${name//$'\r'/ }"; name="${name//$'\n'/ }"
     ver="${ver//$'\t'/ }"; ver="${ver//$'\r'/ }"; ver="${ver//$'\n'/ }"
     png="$icons/$id.png"
