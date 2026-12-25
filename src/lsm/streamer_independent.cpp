@@ -137,10 +137,15 @@ void Streamer::independent_watch() {
                                    static_cast<int>(reg.size), raw) == raw;
     };
     while (running()) {
+        if (vm_paused_.load()) {
+            std::unique_lock lk(pause_mu_);
+            pause_cv_.wait(lk, [&] { return !vm_paused_.load() || !running(); });
+            continue;
+        }
         CaptureConnection video;
         std::string line, error;
         bool rejected = false;
-        if (video.connect(ssh_port_, true, version, running_, line) && line == "H 1") {
+        if (video.connect(ssh_port_, true, version, capture_active_, line) && line == "H 1") {
             protocol_.store(version);
             guest_events_supported_.store(version >= 3 && env("GUEST_EVENTS") != "0");
             watching_.store(true);
@@ -148,7 +153,7 @@ void Streamer::independent_watch() {
                                                       "independent window capture connected (older LSMCapture: run lsm capture-setup)") +
                            (video.over_vsock() ? " over vsock" : " over SSH"));
             after_connect();
-            while (running() && video.line(line, running_, 10000, 2'000'000)) {
+            while (capture_active_.load() && video.line(line, capture_active_, 10000, 2'000'000)) {
                 if (line == "K") continue;
                 if (line.starts_with("S ")) {
                     int w = 0, h = 0;
@@ -177,7 +182,7 @@ void Streamer::independent_watch() {
                     size_t png_size = 0;
                     std::string png;
                     if (!parse_clipboard_image_header(line, png_size) ||
-                        !video.payload(png, png_size, running_, 5000)) {
+                        !video.payload(png, png_size, capture_active_, 5000)) {
                         error = "invalid clipboard image; reconnecting";
                         break;
                     }
@@ -194,7 +199,7 @@ void Streamer::independent_watch() {
                     CaptureFrame header;
                     std::string_view view;
                     std::vector<uint8_t> pixels;
-                    if (!header.parse(line) || !video.payload_view(view, header.size, running_, 5000) ||
+                    if (!header.parse(line) || !video.payload_view(view, header.size, capture_active_, 5000) ||
                         !decode_frame_view(header, view, pixels)) {
                         error = "invalid independent frame; reconnecting";
                         break;
@@ -219,8 +224,8 @@ void Streamer::independent_watch() {
                     for (int i = 0; i < frame.count && error.empty(); ++i) {
                         CaptureRegion region;
                         std::string_view view;
-                        if (!video.line(line, running_, 5000, 256) || !region.parse(line, frame.w, frame.h) ||
-                            !video.payload_view(view, region.size, running_, 5000)) {
+                        if (!video.line(line, capture_active_, 5000, 256) || !region.parse(line, frame.w, frame.h) ||
+                            !video.payload_view(view, region.size, capture_active_, 5000)) {
                             error = "invalid region; reconnecting";
                             break;
                         }
@@ -253,20 +258,26 @@ void Streamer::independent_watch() {
             protocol_.store(0);
             focus_.store(0);
             apply_window_list(kDisconnected);
+            if (vm_paused_.load()) {
+                capture_status("macOS VM paused while idle");
+                continue;
+            }
+        } else if (vm_paused_.load()) {
+            continue;
         } else if (line.starts_with("E ")) {
             error = line.substr(2);
             // The previous session's writer may still be shutting down after disconnect.
             rejected = error != "another capture session is connected";
-        } else if (const int fallback = next_protocol_version(version, line); fallback > 0 && running()) {
+        } else if (const int fallback = next_protocol_version(version, line); fallback > 0 && capture_active_.load()) {
             // The SSH relay connected, but the helper closed it without a greeting (3 -> 2 -> 1).
             version = fallback;
             continue;
         }
         version = newest;
-        if (running()) {
+        if (running() && !vm_paused_.load()) {
             capture_status(error.empty() ? "LSMCapture is unavailable; retrying independent capture" : error, rejected);
             // Short: while macOS boots, every try fails within milliseconds.
-            for (int i = 0; i < 3 && running(); ++i) sleep_ms(100);
+            for (int i = 0; i < 3 && running() && !vm_paused_.load(); ++i) sleep_ms(100);
         }
     }
 }
@@ -409,9 +420,9 @@ void Streamer::independent_input() {
             else {
                 if (!link) {
                     link = std::make_unique<CaptureConnection>();
-                    if (!link->connect(ssh_port_, false, 1, running_, reply) || reply != "H 1") link.reset();
+                    if (!link->connect(ssh_port_, false, 1, capture_active_, reply) || reply != "H 1") link.reset();
                 }
-                if (link && (!link->send("wake 0") || !link->line(reply, running_, 750, 128))) link.reset();
+                if (link && (!link->send("wake 0") || !link->line(reply, capture_active_, 750, 128))) link.reset();
             }
             lock.lock();
         }
@@ -428,17 +439,17 @@ void Streamer::independent_input() {
         guest_buttons.clear();
     };
     auto ensure_relay = [&]() -> bool {
-        if (!watching()) { drop_relay(); return false; }
+        if (!watching() || !capture_active_.load()) { drop_relay(); return false; }
         if (relay) return true;
         relay = std::make_unique<CaptureConnection>();
         std::string reply;
-        if (!relay->connect(ssh_port_, false, 1, running_, reply) || reply != "H 1") {
+        if (!relay->connect(ssh_port_, false, 1, capture_active_, reply) || reply != "H 1") {
             drop_relay();
             return false;
         }
         if (protocol_.load() >= 3 && env("GUEST_EVENTS") != "0") {
             std::string probe;
-            if (!relay->send("evrel") || !relay->line(probe, running_, 750, 128)) {
+            if (!relay->send("evrel") || !relay->line(probe, capture_active_, 750, 128)) {
                 drop_relay();
                 return false;
             }
@@ -457,7 +468,7 @@ void Streamer::independent_input() {
             drop_relay();
             return std::string();
         }
-        if (!relay->line(reply, running_, 750, 128)) {
+        if (!relay->line(reply, capture_active_, 750, 128)) {
             drop_relay();
             return std::string(kLost);
         }
@@ -530,12 +541,24 @@ void Streamer::independent_input() {
     struct Refused { Input event; int64_t since = 0, retry_at = 0; };
     std::unordered_map<uint32_t, Refused> refused;
     while (running()) {
+        if (vm_paused_.load()) {
+            drop_relay();
+            keys.clear();
+            key_down_ms.clear();
+            buttons.clear();
+            button_down_ms.clear();
+            refused.clear();
+            std::unique_lock plk(pause_mu_);
+            pause_cv_.wait(plk, [&] { return !vm_paused_.load() || !running(); });
+            continue;
+        }
         Input event{Input::Release};
         {
             std::unique_lock lock(in_mu_);
             in_cv_.wait_for(lock, std::chrono::milliseconds(refused.empty() ? 200 : 50),
-                            [&] { return !target_q_.empty() || !running(); });
+                            [&] { return !target_q_.empty() || !running() || vm_paused_.load(); });
             if (!running()) break;
+            if (vm_paused_.load()) continue;
             const auto now = now_ms();
             const auto due = std::find_if(refused.begin(), refused.end(),
                                           [&](const auto& entry) { return entry.second.retry_at <= now; });

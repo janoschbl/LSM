@@ -153,6 +153,16 @@ public:
     virtual void arranged(uint32_t wid, bool fits) { (void)wid; (void)fits; }
 };
 
+// Returns true if /proc/mounts (or the provided mounts text) has an active sshfs mount to the guest.
+bool has_active_guest_mount(const std::string& mounts_content = {});
+
+// Pure predicate for idle auto-pause: returns true once zero visible Mac windows have been shown
+// for at least idle_pause_secs while connected, not opening startup apps, with no active awake holds
+// (lsm shell / lsm install) and no active guest sshfs mount.
+bool should_idle_pause(int idle_pause_secs, bool vm_paused, bool watching, bool opening_apps,
+                       size_t window_count, int64_t now_ms, int64_t idle_since_ms,
+                       int awake_holds = 0, bool active_mount = false);
+
 class Streamer {
 public:
     enum class Hit { Content, Chrome, Drag, Close, Minimize, Zoom };
@@ -163,6 +173,14 @@ public:
     void start(const std::vector<std::string>& apps = {});
     void initial_launch_complete();
     void stop();
+    // Auto-pause the VM via QMP stop after secs with 0 visible windows (0 disables).
+    void set_idle_pause_secs(int secs);
+    bool vm_paused() const { return vm_paused_.load(); }
+    bool wake_vm();
+    // Hold the VM awake while headless operations (lsm shell, lsm install) run.
+    void add_awake_hold();
+    void release_awake_hold();
+    int awake_holds() const;
 
     // Input from a host window, in its own pixel coordinates.
     void mouse_move(uint32_t wid, double lx, double ly);
@@ -238,6 +256,7 @@ private:
     void capture_loop();
     void vnc_loop();
     void input_loop();
+    void idle_loop();
     void clip_loop();
     void apply_window_list(const std::string& list);
     void arrange_loop();
@@ -267,6 +286,14 @@ private:
 
     std::atomic<bool> running_{false}, watching_{false}, vnc_live_{false};
     std::atomic<bool> opening_apps_{false};
+    std::atomic<int> idle_pause_secs_{0};
+    std::atomic<int> awake_holds_{0};
+    std::atomic<bool> vm_paused_{false};
+    std::atomic<bool> capture_active_{false};
+    std::atomic<uint64_t> wake_gen_{0};
+    std::atomic<int64_t> idle_since_ms_{0};
+    mutable std::mutex pause_mu_;
+    std::condition_variable pause_cv_;
     std::atomic<int64_t> last_input_ms_{0}, stack_changed_ms_{0};
     std::atomic<double> scale_{1.0};
     std::atomic<uint32_t> focus_{0};          // protocol 2: the window macOS sends keys to
@@ -318,7 +345,7 @@ private:
     std::map<uint32_t, int64_t> uncovered_ms_; // tiling: last raise per window
     std::atomic<bool> arranging_{false};      // a corner drag is running: host pointer input waits
 
-    std::thread watch_t_, capture_t_, vnc_t_, input_t_, arrange_t_, profile_t_, clip_t_;
+    std::thread watch_t_, capture_t_, vnc_t_, input_t_, arrange_t_, profile_t_, clip_t_, idle_t_;
 };
 
 // Converts an SDL float wheel delta into pixel scroll delta for guest CGEventPost smooth scrolling.

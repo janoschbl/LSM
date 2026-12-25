@@ -192,15 +192,151 @@ std::string btn_ev(const char* b, bool down) {
 
 } // namespace
 
+bool has_active_guest_mount(const std::string& mounts_content) {
+    const std::string text = mounts_content.empty() ? read_file("/proc/mounts") : mounts_content;
+    std::istringstream in(text);
+    for (std::string line; std::getline(in, line);) {
+        std::istringstream fields(line);
+        std::string src, target, fstype;
+        if (!(fields >> src >> target >> fstype)) continue;
+        if (fstype == "fuse.sshfs" && src.rfind("wsm@127.0.0.1:", 0) == 0) return true;
+    }
+    return false;
+}
+
+bool should_idle_pause(int idle_pause_secs, bool vm_paused, bool watching, bool opening_apps,
+                       size_t window_count, int64_t now, int64_t idle_since_ms,
+                       int awake_holds, bool active_mount) {
+    if (idle_pause_secs <= 0 || vm_paused || !watching || opening_apps || window_count > 0 ||
+        awake_holds > 0 || active_mount || idle_since_ms <= 0)
+        return false;
+    return now - idle_since_ms >= static_cast<int64_t>(idle_pause_secs) * 1000;
+}
+
 Streamer::Streamer(Presenter& out, std::string vm, int ssh_port, CaptureMode mode)
     : out_(out), vm_(std::move(vm)), vm_dir_(vm_dir(vm_)), root_(lsm_root()), ssh_port_(ssh_port), mode_(mode) {}
 
 Streamer::~Streamer() { stop(); }
 
+void Streamer::set_idle_pause_secs(int secs) {
+    idle_pause_secs_.store(std::max(0, secs));
+}
+
+bool Streamer::wake_vm() {
+    bool woke = false;
+    {
+        std::lock_guard<std::mutex> lk(pause_mu_);
+        ++wake_gen_;
+        idle_since_ms_.store(0);
+        if (!vm_paused_.load()) return true;
+        std::string reply;
+        if (!QmpClient(vm_dir_ + "/qmp.sock").execute(R"({"execute":"cont"})", reply, 3000)) {
+            log_line("stream", "failed to resume paused macOS VM via QMP");
+            return false;
+        }
+        vm_paused_.store(false);
+        capture_active_.store(true);
+        woke = true;
+    }
+    if (woke) {
+        log_line("stream", "resumed macOS VM from idle pause");
+        pause_cv_.notify_all();
+        cap_cv_.notify_all();
+        in_cv_.notify_all();
+        ar_cv_.notify_all();
+    }
+    return true;
+}
+
+void Streamer::add_awake_hold() {
+    ++awake_holds_;
+    wake_vm();
+}
+
+void Streamer::release_awake_hold() {
+    std::lock_guard<std::mutex> lk(pause_mu_);
+    int cur = awake_holds_.load();
+    while (cur > 0 && !awake_holds_.compare_exchange_weak(cur, cur - 1)) {}
+    idle_since_ms_.store(0);
+}
+
+int Streamer::awake_holds() const {
+    return awake_holds_.load() + count_awake_holds();
+}
+
+void Streamer::idle_loop() {
+    while (running_.load()) {
+        {
+            std::unique_lock<std::mutex> lk(pause_mu_);
+            pause_cv_.wait_for(lk, std::chrono::seconds(1), [&] { return !running_.load(); });
+            if (!running_.load()) break;
+        }
+        const int secs = idle_pause_secs_.load();
+        const int holds = awake_holds();
+        if (secs <= 0 || vm_paused_.load() || !watching_.load() || opening_apps_.load() ||
+            window_count() > 0 || holds > 0 || has_active_guest_mount()) {
+            idle_since_ms_.store(0);
+            continue;
+        }
+        const int64_t now = now_ms();
+        int64_t since = idle_since_ms_.load();
+        if (since == 0) {
+            idle_since_ms_.store(now);
+            continue;
+        }
+        const uint64_t gen = wake_gen_.load();
+        if (!should_idle_pause(secs, vm_paused_.load(), watching_.load(), opening_apps_.load(),
+                               window_count(), now, since, holds, has_active_guest_mount()))
+            continue;
+
+        bool paused_ok = false;
+        {
+            std::unique_lock<std::mutex> lk(pause_mu_);
+            if (!running_.load() || vm_paused_.load() || !watching_.load() || opening_apps_.load() ||
+                window_count() > 0 || awake_holds() > 0 || wake_gen_.load() != gen ||
+                has_active_guest_mount()) {
+                idle_since_ms_.store(0);
+                continue;
+            }
+            // Close active capture streams before freezing vCPUs so desktop-crop and independent
+            // capture park immediately without hitting read timeouts or retrying SSH.
+            vm_paused_.store(true);
+            capture_active_.store(false);
+            if (int p = watch_pid_.load(); p > 0) ::kill(p, SIGTERM);
+            if (int p = clip_pid_.load(); p > 0) ::kill(p, SIGTERM);
+            if (int s = vnc_sock_.load(); s >= 0) shutdown(s, SHUT_RDWR);
+            cap_cv_.notify_all();
+            in_cv_.notify_all();
+            ar_cv_.notify_all();
+
+            std::string reply;
+            if (QmpClient(vm_dir_ + "/qmp.sock").execute(R"({"execute":"stop"})", reply, 3000)) {
+                idle_since_ms_.store(0);
+                paused_ok = true;
+            } else {
+                vm_paused_.store(false);
+                capture_active_.store(true);
+                idle_since_ms_.store(0);
+            }
+        }
+        if (paused_ok) {
+            log_line("stream", "no visible Mac windows for " + std::to_string(secs) + "s; paused macOS VM to save CPU");
+        } else {
+            pause_cv_.notify_all();
+            cap_cv_.notify_all();
+            in_cv_.notify_all();
+            ar_cv_.notify_all();
+        }
+    }
+}
+
 void Streamer::start(const std::vector<std::string>& apps) {
     if (running_.exchange(true)) return;
     startup_apps_ = apps;
     opening_apps_.store(!apps.empty());
+    vm_paused_.store(false);
+    capture_active_.store(true);
+    idle_since_ms_.store(0);
     fs::create_directories(root_ + "/tmp");
     clip_t_ = std::thread(&Streamer::clip_loop, this);
     if (mode_ == CaptureMode::Independent) {
@@ -213,6 +349,8 @@ void Streamer::start(const std::vector<std::string>& apps) {
         input_t_ = std::thread(&Streamer::input_loop, this);
         arrange_t_ = std::thread(&Streamer::arrange_loop, this);
     }
+    if (idle_pause_secs_.load() > 0)
+        idle_t_ = std::thread(&Streamer::idle_loop, this);
 }
 
 void Streamer::initial_launch_complete() {
@@ -222,6 +360,12 @@ void Streamer::initial_launch_complete() {
 
 void Streamer::stop() {
     if (!running_.exchange(false)) return;
+    capture_active_.store(false);
+    {
+        std::lock_guard<std::mutex> lk(pause_mu_);
+        vm_paused_.store(false);
+    }
+    pause_cv_.notify_all();
     initial_launch_complete();
     if (int p = watch_pid_.load(); p > 0) ::kill(p, SIGTERM);
     if (int p = clip_pid_.load(); p > 0) ::kill(p, SIGTERM);
@@ -230,7 +374,7 @@ void Streamer::stop() {
     cap_cv_.notify_all();
     ar_cv_.notify_all();
     clip_cv_.notify_all();
-    for (auto* t : {&watch_t_, &capture_t_, &vnc_t_, &input_t_, &arrange_t_, &clip_t_})
+    for (auto* t : {&idle_t_, &watch_t_, &capture_t_, &vnc_t_, &input_t_, &arrange_t_, &clip_t_})
         if (t->joinable()) t->join();
     if (profile_t_.joinable()) profile_t_.join();
     std::lock_guard<std::mutex> lk(sh_mu_);
@@ -296,7 +440,7 @@ void Streamer::clip_loop() {
             item = std::move(*pending_clip_);
             pending_clip_.reset();
         }
-        if (!watching_.load()) continue;
+        if (!watching_.load() || vm_paused_.load()) continue;
         auto a = ssh_argv(ssh_port_);
         if (item.is_png) {
             a.push_back(R"(osascript -l JavaScript -e 'ObjC.import("AppKit"); var d=$.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile; if(d.length>0){var pb=$.NSPasteboard.generalPasteboard; pb.clearContents; pb.setDataForType(d, $.NSPasteboardTypePNG);}')");
@@ -453,6 +597,9 @@ std::string Streamer::debug_json() const {
       << ",\"capture\":" << json_string(mode_ == CaptureMode::Independent ? "independent" : "desktop-crop")
       << ",\"capture_status\":" << json_string(capture_status_)
       << ",\"vnc\":" << (vnc_live_.load() ? "true" : "false") << ",\"protocol\":" << protocol_.load()
+      << ",\"paused\":" << (vm_paused_.load() ? "true" : "false")
+      << ",\"idle_pause_secs\":" << idle_pause_secs_.load()
+      << ",\"awake_holds\":" << awake_holds()
       << ",\"focus\":" << focus_.load() << ",\"guest_events\":" << (guest_events_supported_.load() ? "true" : "false")
       << ",\"input_asked\":" << asked_.load() << ",\"input_direct\":" << direct_.load()
       << ",\"windows\":[";
@@ -555,18 +702,27 @@ void Streamer::after_connect() {
 
 void Streamer::watch_loop() {
     while (running_.load()) {
+        if (vm_paused_.load()) {
+            std::unique_lock<std::mutex> lk(pause_mu_);
+            pause_cv_.wait(lk, [&] { return !vm_paused_.load() || !running_.load(); });
+            continue;
+        }
         Proc p;
         auto a = ssh_argv(ssh_port_);
         a.push_back("osascript -l JavaScript -");
-        if (!spawn(a, p)) { sleep_ms(2000); continue; }
+        if (!spawn(a, p)) {
+            if (!vm_paused_.load()) sleep_ms(2000);
+            continue;
+        }
         watch_pid_.store(p.pid);
         ssize_t wr = ::write(p.in_w, kWindowScript, std::strlen(kWindowScript));
         (void)wr;
         close_in(p);
         std::string acc, last_list;
         int64_t last_line = now_ms();
-        while (running_.load()) {
+        while (capture_active_.load()) {
             int n = read_some(p, acc, 500);
+            if (!capture_active_.load()) break;
             if (n < 0) break;
             if (n == 0) {
                 if (now_ms() - last_line > 15000) break;   // no keepalive: the session hangs
@@ -608,11 +764,13 @@ void Streamer::watch_loop() {
                 }
             }
         }
-        if (watching_.exchange(false)) log_line("stream", "lost the connection to macOS; retrying");
+        const bool paused = vm_paused_.load();
+        if (watching_.exchange(false) && !paused) log_line("stream", "lost the connection to macOS; retrying");
         watch_pid_.store(-1);
         kill_proc(p);
         apply_window_list(kDisconnected);
-        for (int i = 0; i < 30 && running_.load(); ++i) sleep_ms(100);
+        if (paused) continue;
+        for (int i = 0; i < 30 && running_.load() && !vm_paused_.load(); ++i) sleep_ms(100);
     }
 }
 
@@ -913,11 +1071,17 @@ void Streamer::arrange_loop() {
     std::map<uint32_t, int64_t> wait_until;   // blocked: try again after this
     const bool trace = !env("TILE_DEBUG").empty();
     while (running_.load()) {
+        if (vm_paused_.load()) {
+            std::unique_lock<std::mutex> lk(pause_mu_);
+            pause_cv_.wait(lk, [&] { return !vm_paused_.load() || !running_.load(); });
+            continue;
+        }
         uint32_t wid = 0;
         Rect t;
         {
             std::unique_lock<std::mutex> lk(ar_mu_);
-            ar_cv_.wait_for(lk, std::chrono::milliseconds(200), [&] { return !ar_q_.empty() || !running_.load(); });
+            ar_cv_.wait_for(lk, std::chrono::milliseconds(200), [&] { return !ar_q_.empty() || !running_.load() || vm_paused_.load(); });
+            if (!running_.load() || vm_paused_.load()) continue;
             if (ar_q_.empty()) continue;
             wid = ar_q_.begin()->first;
             t = ar_q_.begin()->second;
@@ -1050,6 +1214,12 @@ bool Streamer::lookup(uint32_t wid, Win& out) const {
 // and sends only those. Pixels land in fb_ (BGRX).
 void Streamer::vnc_loop() {
     while (running_.load()) {
+        if (vm_paused_.load()) {
+            vnc_live_.store(false);
+            std::unique_lock<std::mutex> lk(pause_mu_);
+            pause_cv_.wait(lk, [&] { return !vm_paused_.load() || !running_.load(); });
+            continue;
+        }
         if (!watching_.load()) { vnc_live_.store(false); sleep_ms(500); continue; }
         int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
         sockaddr_in a{};
@@ -1059,7 +1229,7 @@ void Streamer::vnc_loop() {
         if (s < 0 || connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
             if (s >= 0) ::close(s);
             vnc_live_.store(false);
-            for (int i = 0; i < 30 && running_.load(); ++i) sleep_ms(100);
+            for (int i = 0; i < 30 && running_.load() && !vm_paused_.load(); ++i) sleep_ms(100);
             continue;
         }
         int one = 1, rcv = 8 << 20;
@@ -1104,7 +1274,7 @@ void Streamer::vnc_loop() {
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         int64_t last_full_req = now_ms();
         std::vector<uint8_t> row;
-        while (ok && running_.load() && watching_.load()) {
+        while (ok && capture_active_.load() && watching_.load()) {
             uint8_t type = 0;
             bool to = false;
             if (!sock_read(s, &type, 1, &to)) {
@@ -1167,7 +1337,8 @@ void Streamer::vnc_loop() {
         vnc_live_.store(false);
         vnc_sock_.store(-1);
         ::close(s);
-        for (int i = 0; i < 10 && running_.load(); ++i) sleep_ms(100);
+        if (vm_paused_.load()) continue;
+        for (int i = 0; i < 10 && running_.load() && !vm_paused_.load(); ++i) sleep_ms(100);
     }
 }
 
@@ -1182,6 +1353,11 @@ void Streamer::capture_loop() {
     int64_t last_full = 0, last_stack_change = 0;
     double last_scale = 0;
     while (running_.load()) {
+        if (vm_paused_.load()) {
+            std::unique_lock<std::mutex> lk(pause_mu_);
+            pause_cv_.wait(lk, [&] { return !vm_paused_.load() || !running_.load(); });
+            continue;
+        }
         std::vector<Win> list;
         int64_t stack_changed;
         {
@@ -1391,10 +1567,16 @@ void Streamer::queue_abs(int gx, int gy) {
 void Streamer::input_loop() {
     QmpSession qmp(qmp_socket(vm_, "in"), vm_dir_ + "/qmp.sock");
     while (running_.load()) {
+        if (vm_paused_.load()) {
+            std::unique_lock<std::mutex> lk(pause_mu_);
+            pause_cv_.wait(lk, [&] { return !vm_paused_.load() || !running_.load(); });
+            continue;
+        }
         std::deque<std::string> batch;
         {
             std::unique_lock<std::mutex> lk(in_mu_);
-            in_cv_.wait_for(lk, std::chrono::milliseconds(200), [&] { return !in_q_.empty() || !running_.load(); });
+            in_cv_.wait_for(lk, std::chrono::milliseconds(200), [&] { return !in_q_.empty() || !running_.load() || vm_paused_.load(); });
+            if (!running_.load() || vm_paused_.load()) continue;
             batch.swap(in_q_);
         }
         if (batch.empty()) continue;

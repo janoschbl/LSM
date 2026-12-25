@@ -21,7 +21,7 @@ Run these from a second terminal.
 | `lsm setup --accept-license` | Downloads and installs macOS. See [Set up macOS](setup.md). |
 | `lsm setup --accept-license --vm-dir <dir>` | The same, with macOS in `<dir>`. Only before macOS exists. |
 | `lsm setup --repair` | Redoes only the account, SSH and auto-login step. |
-| `lsm run [app ...]` | Starts the runtime and shows its app windows. |
+| `lsm run [--idle-pause-secs N] [app ...]` | Starts the runtime and shows its app windows. Optional `--idle-pause-secs N` overrides the `idle-pause` setting for this session. |
 | `lsm open <app>` | Opens a Mac app by bundle ID (`com.apple.Safari`), name, or path. |
 | `lsm install <file>` | Installs a `.dmg`, `.pkg`, `.zip` or `.app` into the runtime. |
 | `lsm apps [--refresh]` | Lists the Mac apps. `--refresh` asks the running macOS and copies their icons. |
@@ -33,6 +33,7 @@ Run these from a second terminal.
 | `lsm move`, `click`, `drag`, `scroll`, `key`, `type` | Send pointer and keyboard input to the runtime. |
 | `lsm status` | Prints the window session as JSON. |
 | `lsm pause` | Closes the window session and pauses macOS in memory. `lsm open` and `lsm run` resume it. Jobs inside macOS stop running while paused. |
+| `lsm wake` | Resumes an idle-paused macOS VM without restarting the window session. |
 | `lsm stop` | Shuts the runtime down. |
 
 ## Install an app
@@ -49,7 +50,7 @@ The app has to support x86-64. If a launch fails, try the bundle ID instead of t
 
 ## Drive macOS from a script
 
-These commands go through QEMU, not through macOS, so they also work without a window session, at the login screen and on system dialogs. The runtime has to be running, and not paused.
+These commands go through QEMU, not through macOS, so they also work without a window session, at the login screen and on system dialogs. The runtime has to be running; if it is paused, the command wakes it first.
 
 ```sh
 lsm screenshot shot.png

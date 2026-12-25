@@ -45,6 +45,11 @@ if(WAYLAND_CLIENT_FOUND)
 endif()
 add_test(NAME host-invariants COMMAND lsm-host-invariants-test)
 
+add_executable(lsm-idle-pause-test idle_pause.cpp)
+target_compile_options(lsm-idle-pause-test PRIVATE -Wall -Wextra)
+target_link_libraries(lsm-idle-pause-test PRIVATE lsm-session lsm-computer-use)
+add_test(NAME idle-pause COMMAND lsm-idle-pause-test $<TARGET_FILE:lsm>)
+
 # Benchmarks against a running macOS runtime (not run by ctest).
 add_executable(lsm-capture-check bench/capture_check.cpp)
 target_compile_options(lsm-capture-check PRIVATE -Wall -Wextra)

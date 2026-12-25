@@ -4,6 +4,7 @@
 // input-send-event. The PNG encoding is SDL3's, which LSM already links: no new dependency.
 #include "computer_use.hpp"
 
+#include "library.hpp"
 #include "qmp.hpp"
 #include "util.hpp"
 
@@ -117,6 +118,34 @@ std::string format_qmp_error(const std::string& fallback, const std::string& det
     return fallback + ": " + detail;
 }
 
+bool ensure_awake_for_qmp(const std::string& sock, std::string& err) {
+    std::string reply;
+    if (session_request("status", reply, 500) && reply.find("\"paused\":true") != std::string::npos) {
+        reply.clear();
+        if (!session_request("wake", reply, 3000) || reply != "ok") {
+            err = reply.empty() ? "The paused runtime could not be resumed" : reply;
+            return false;
+        }
+        return true;
+    }
+    reply.clear();
+    std::string qmp_err;
+    if (!QmpClient(sock).execute(R"({"execute":"query-status"})", reply, 1500, &qmp_err)) {
+        err = qmp_err;
+        return false;
+    }
+    if (qmp_status_is_paused(reply)) {
+        reply.clear();
+        if (session_request("wake", reply, 3000) && reply == "ok") return true;
+        reply.clear();
+        if (!QmpClient(sock).execute(R"({"execute":"cont"})", reply, 3000, &qmp_err)) {
+            err = qmp_err.empty() ? "The paused runtime could not be resumed" : qmp_err;
+            return false;
+        }
+    }
+    return true;
+}
+
 std::string screenshot_tmp_path() {
     // A file of its own, so screenshots taken at the same time don't read each other's.
     return runtime_dir() + "/lsm-screenshot-" + std::to_string(getpid()) + ".ppm";
@@ -193,6 +222,12 @@ int cmd_screenshot(const Options& o, const std::string& sock) {
         return 2;
     }
     const bool png = ext == ".png";
+    AwakeHold hold;
+    std::string wake_err;
+    if (!ensure_awake_for_qmp(sock, wake_err)) {
+        report_error(o, format_qmp_error("The runtime's screen could not be captured", wake_err));
+        return 1;
+    }
     const std::string tmp = screenshot_tmp_path();
     FileCleanup cleanup{tmp};
     QmpClient qmp(sock);
@@ -264,7 +299,14 @@ int cmd_pointer(const std::string& cmd, const Options& o, const std::string& soc
     int sw = o.screen_w, sh = o.screen_h;
     if (o.have_screen) {
         if (!check_bounds(sw, sh)) return 2;
-    } else {
+    }
+    AwakeHold hold;
+    std::string wake_err;
+    if (!ensure_awake_for_qmp(sock, wake_err)) {
+        report_error(o, format_qmp_error("The runtime did not take the " + cmd, wake_err));
+        return 1;
+    }
+    if (!o.have_screen) {
         std::string qmp_err;
         if (!qmp.screen_size(screenshot_tmp_path(), sw, sh, &qmp_err)) {
             report_error(o, format_qmp_error("The runtime's screen could not be captured", qmp_err));
@@ -314,6 +356,12 @@ int cmd_key(const Options& o, const std::string& sock) {
             report_error(o, k + " is not a QEMU key name (like ret, esc, spc, meta_l)");
             return 2;
         }
+    AwakeHold hold;
+    std::string wake_err;
+    if (!ensure_awake_for_qmp(sock, wake_err)) {
+        report_error(o, format_qmp_error("The runtime did not take the key", wake_err));
+        return 1;
+    }
     QmpClient qmp(sock);
     std::string qmp_err;
     if (!qmp.combo(o.pos, 30, &qmp_err)) {
@@ -345,6 +393,12 @@ int cmd_type(const Options& o, const std::string& sock) {
         return 2;
     }
     TypeSignalGuard sig_guard;
+    AwakeHold hold;
+    std::string wake_err;
+    if (!ensure_awake_for_qmp(sock, wake_err)) {
+        report_error(o, format_qmp_error("The runtime did not take the text", wake_err));
+        return 1;
+    }
     QmpClient qmp(sock);
     std::string qmp_err;
     if (!qmp.type_text(text, 20, 45, &g_stop_signal, &qmp_err)) {
