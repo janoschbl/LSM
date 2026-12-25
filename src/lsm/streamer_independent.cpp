@@ -686,7 +686,9 @@ void Streamer::independent_input() {
             }
         } else if (event.kind == Input::Wheel && guest_events_supported_.load() && protocol_.load() >= 3) {
             const std::string reply = request(format_guest_scroll(event.wid, event.x, event.y, event.dx_px, event.dy_px));
-            if (classify_guest_pointer_reply(reply) != GuestReplyAction::FallbackQmp) continue;
+            // The QEMU wheel goes through natural scrolling, so it turns the other way and much
+            // faster. A turn the guest refuses (covered or unfocused window) is dropped instead.
+            if (reply == "NO" || classify_guest_pointer_reply(reply) != GuestReplyAction::FallbackQmp) continue;
         } else if (event.kind == Input::Move && guest_events_supported_.load() && protocol_.load() >= 3) {
             const bool active = keyboard_target(event.wid) || !guest_buttons.empty() ||
                                 !buttons.empty() || (now_ms() - last_focus_ms < 500);

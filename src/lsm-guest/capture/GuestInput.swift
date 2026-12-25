@@ -266,7 +266,8 @@ final class GuestInput {
                CGFloat(x) < node.bounds.width, CGFloat(y) < node.bounds.height,
                display.contains(raw) {
                 var occluded = false
-                for otherID in scene.order {
+                // scene.order runs back to front, so walk it from the front.
+                for otherID in scene.order.reversed() {
                     if otherID == wid { break }
                     guard let other = scene.nodes[otherID] else { continue }
                     if other.kind == .tooltip { continue }
@@ -283,7 +284,7 @@ final class GuestInput {
     }
 
     func scroll(scene: WindowScene, wid: CGWindowID, x: Int, y: Int, dx: Int32, dy: Int32) -> String {
-        if isSecureInputEnabled { return "SEC" }
+        // Secure input only covers the keyboard, so a focused password box does not stop scrolling.
         guard let point = resolvePoint(scene, wid: wid, x: x, y: y) else { return "NO" }
         postPointerMove(to: point)
         // CGEvent(scrollWheelEvent2Source:) posted via .cghidEventTap is NOT inverted by

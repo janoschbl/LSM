@@ -723,10 +723,11 @@ final class WindowScene {
            nodes[hitID]?.kind == .tooltip { return p }
 
         // AppKit sheets, popups, and timed-out AX hits can return their parent's AX window ID,
-        // an element from a separate view service, or .cannotComplete. The focused target must
+        // an element from a separate view service, or .cannotComplete. Web pages (Safari, Chromium)
+        // return an element without any window ID. The focused target must
         // also be the topmost WindowServer surface at this exact point (ignoring tooltips and
         // suppressed overlays belonging to this window).
-        guard status == .cannotComplete || node.kind == .menu || node.kind == .suggestion || node.modal else { return nil }
+        guard status == .cannotComplete || hitID == 0 || node.kind == .menu || node.kind == .suggestion || node.modal else { return nil }
         let front = list.first { item in
             guard (item[kCGWindowAlpha as String] as? Double ?? 1) > 0,
                   rect(item)?.contains(p) == true,
