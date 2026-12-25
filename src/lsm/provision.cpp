@@ -239,6 +239,14 @@ bool Provisioner::ui_signature(uint64_t& sig) const {
 bool Provisioner::open_recovery_terminal() {
     QmpClient q(vm_dir_ + "/qmp.sock");
     for (int attempt = 0; attempt < 4; ++attempt) {
+        if (attempt == 1) {
+            // Fresh NVRAM on macOS Tahoe boots Recovery into the Language Picker (English
+            // pre-selected), where Shift+Cmd+T and the Utilities menu are unavailable until
+            // Return advances past it.
+            say("Recovery may be waiting on the language picker, pressing Return");
+            q.key("ret");
+            sleep_ms(8000);
+        }
         q.key("esc");
         sleep_ms(800);
         q.combo({"shift", "meta_l", "t"}, 100);
@@ -342,41 +350,63 @@ bool Provisioner::step_install() {
     return true;
 }
 
+FirstBootTracker::FirstBootTracker(uint64_t initial_bytes, int64_t start_ms, bool resumed)
+    : start_bytes(initial_bytes),
+      last_bytes(initial_bytes),
+      min_growth(resumed ? 0 : kMinGrowthBytes),
+      quiet_since_ms(start_ms),
+      restarted(resumed) {}
+
+bool FirstBootTracker::update(uint64_t now_bytes, int64_t now_ms, double lit, uint64_t ui_sig, bool terminal_vis) {
+    // The image can shrink (discarded blocks), and du fails to 0: never let that wrap
+    // around into "grew by 16 EiB", which would pass the growth check below at once.
+    const uint64_t grown = now_bytes > start_bytes ? now_bytes - start_bytes : 0;
+    // Quiet means no real writing: a booted desktop (Spotlight, Photos, logs) keeps adding a
+    // cluster or two (64-128 KB) every minute, which would hold off "quiet" forever.
+    if ((now_bytes > last_bytes ? now_bytes - last_bytes : last_bytes - now_bytes) > kQuietDeltaBytes) {
+        last_bytes = now_bytes;
+        quiet_since_ms = now_ms;
+    }
+    const bool ui_ready = restarted && grown >= min_growth && lit > 0.05 && ui_sig != 0 && !terminal_vis;
+    if (ui_ready) {
+        if (ui_since_ms == 0) ui_since_ms = now_ms;
+    } else {
+        ui_since_ms = 0;
+    }
+    return ui_ready && ((now_ms - quiet_since_ms > kSettleMs) || (now_ms - ui_since_ms > kSettleMs));
+}
+
 bool Provisioner::step_wait_first_boot(bool resumed) {
     // startosinstall restarts several times. Progress is the disk's growth; done is the first
-    // boot that stays up with the disk quiet.
+    // boot that stays up with a non-Terminal UI (or the disk quiet).
     begin("install");
-    uint64_t start = disk_bytes(), last = start;
-    int64_t quiet_since = now_ms();
+    FirstBootTracker tracker(disk_bytes(), now_ms(), resumed);
     int last_pct = -1;
-    bool restarted = resumed;   // a resumed run: the runtime was started again already
-    const uint64_t min_growth = resumed ? 0 : 6ull * 1024 * 1024 * 1024;
     for (int t = 0; t < 4 * 3600; t += 20) {
         sleep_ms(20000);
         if (!vm_running()) {
             say("the runtime stopped during the install; starting it again");
-            restarted = true;
+            tracker.restarted = true;
+            tracker.ui_since_ms = 0;
             reims("start " + vm_);
             continue;
         }
-        uint64_t now = disk_bytes();
-        // The image can shrink (discarded blocks), and du fails to 0: never let that wrap
-        // around into "grew by 16 EiB", which would pass the growth check below at once.
-        const uint64_t grown = now > start ? now - start : 0;
+        const uint64_t now = disk_bytes();
+        const uint64_t grown = now > tracker.start_bytes ? now - tracker.start_bytes : 0;
         int pct = static_cast<int>(std::min(100.0, 100.0 * static_cast<double>(grown) / (14.0 * 1024 * 1024 * 1024)));
         if (pct / 10 != last_pct / 10) { last_pct = pct; say("install progress ~" + std::to_string(pct) + "%"); }
         progress(pct);
-        // Quiet means no real writing: a booted desktop (Spotlight, Photos, logs) keeps adding a
-        // cluster or two (64-128 KB) every minute, which would hold off "quiet" forever.
-        if ((now > last ? now - last : last - now) > 64ull * 1024 * 1024) { last = now; quiet_since = now_ms(); }
         // A black screen is a restart: startosinstall's "Preparing" ends with one. Before that,
         // the disk goes quiet too (fast hosts finish copying minutes before the restart), so
-        // done needs a restart seen, Recovery's Terminal gone, and a lit, quiet screen.
+        // done needs a restart seen, Recovery's Terminal gone, and a lit, settled screen.
         double lit = lit_fraction();
-        if (lit >= 0 && lit < 0.01 && !restarted) { restarted = true; say("the installer restarted the runtime"); }
+        if (lit >= 0 && lit < 0.01 && !tracker.restarted) {
+            tracker.restarted = true;
+            say("the installer restarted the runtime");
+        }
         // Setup Assistant turns the display off after a few minutes: a black screen then
         // hides the finished install. A pointer nudge wakes it (and does nothing otherwise).
-        if (restarted && lit >= 0 && lit < 0.01) {
+        if (tracker.restarted && lit >= 0 && lit < 0.01) {
             QmpClient q(vm_dir_ + "/qmp.sock");
             std::string r;
             for (int x : {16000, 16400, 16000})
@@ -388,8 +418,9 @@ bool Provisioner::step_wait_first_boot(bool resumed) {
         // A real screen (many colours: Setup Assistant, a login window), not the installer's flat
         // grey or black phases, and not Recovery's Terminal.
         uint64_t sig = 0;
-        if (restarted && grown >= min_growth && now_ms() - quiet_since > 240000 && lit > 0.05 &&
-            ui_signature(sig) && sig != 0 && !terminal_visible())
+        const bool have_sig = lit > 0.05 && ui_signature(sig);
+        const bool term_vis = have_sig && sig != 0 && terminal_visible();
+        if (tracker.update(now, now_ms(), lit, have_sig ? sig : 0, term_vis))
             return true;
     }
     return fail("Installing macOS took longer than 4 hours and was stopped.");
@@ -468,6 +499,12 @@ bool Provisioner::boot_into_recovery() {
             prev = sig;
             if (settled < 3) continue;
             for (int tries = 0; tries < 3 && !opened; ++tries) {
+                if (tries == 1) {
+                    say("Recovery may be waiting on the language picker, pressing Return");
+                    q.key("ret");
+                    sleep_ms(8000);
+                    signature(sig);
+                }
                 uint64_t before = sig, after = 0;
                 q.key("esc");
                 sleep_ms(800);
