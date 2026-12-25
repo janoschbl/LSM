@@ -13,8 +13,9 @@ name="LSM Capture Signing"
 tmp=""
 partial_keychain=""
 cleanup() {
-    [ -n "$tmp" ] && rm -rf "$tmp"
-    [ -n "$partial_keychain" ] && rm -f "$partial_keychain"
+    # Not `[ ... ] && rm`: a false test as the last command would make a successful run exit 1.
+    if [ -n "$tmp" ]; then rm -rf "$tmp"; fi
+    if [ -n "$partial_keychain" ]; then rm -f "$partial_keychain"; fi
 }
 trap cleanup EXIT
 
