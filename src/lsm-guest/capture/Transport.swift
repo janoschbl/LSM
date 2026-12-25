@@ -245,6 +245,8 @@ final class VideoMailbox: @unchecked Sendable {
     }
     private var scene: String?
     private var clipboard: String?
+    private var clipboardImage: Data?
+    private var cursorShape: String?
     private var notice: String?
     private var ended = false
 
@@ -293,6 +295,26 @@ final class VideoMailbox: @unchecked Sendable {
         condition.lock()
         if !ended {
             clipboard = line
+            clipboardImage = nil
+            condition.signal()
+        }
+        condition.unlock()
+    }
+
+    func copyImage(_ png: Data) {
+        condition.lock()
+        if !ended {
+            clipboardImage = png
+            clipboard = nil
+            condition.signal()
+        }
+        condition.unlock()
+    }
+
+    func cursor(_ line: String) {
+        condition.lock()
+        if !ended {
+            cursorShape = line
             condition.signal()
         }
         condition.unlock()
@@ -344,6 +366,8 @@ final class VideoMailbox: @unchecked Sendable {
         allowed.removeAll()
         scene = nil
         clipboard = nil
+        clipboardImage = nil
+        cursorShape = nil
         let keepNotice = drainNotice && notice != nil && peerRef != nil
         if !keepNotice {
             notice = nil
@@ -380,15 +404,19 @@ final class VideoMailbox: @unchecked Sendable {
         }
         while true {
             condition.lock()
-            if !ended, scene == nil, clipboard == nil, notice == nil, order.isEmpty {
+            if !ended, scene == nil, clipboard == nil, clipboardImage == nil, cursorShape == nil, notice == nil, order.isEmpty {
                 _ = condition.wait(until: Date(timeIntervalSinceNow: 0.25))
             }
             let done = ended
             let nextScene = scene
             let nextClip = clipboard
+            let nextClipImage = clipboardImage
+            let nextCursor = cursorShape
             let nextNotice = notice
             scene = nil
             clipboard = nil
+            clipboardImage = nil
+            cursorShape = nil
             notice = nil
             let nextID = order.isEmpty ? nil : order.removeFirst()
             let entry = nextID.flatMap { frames.removeValue(forKey: $0) }
@@ -404,8 +432,19 @@ final class VideoMailbox: @unchecked Sendable {
                 if !peer.send(nextScene) { tlog.warning("video writer exit: scene send failed errno=\(errno)"); return }
                 touchSent()
             }
+            if let nextCursor {
+                if !peer.send(nextCursor) { tlog.warning("video writer exit: cursor send failed errno=\(errno)"); return }
+                touchSent()
+            }
             if let nextClip {
                 if !peer.send(nextClip) { tlog.warning("video writer exit: clip send failed errno=\(errno)"); return }
+                touchSent()
+            }
+            if let nextClipImage {
+                if !peer.send(Data("CI \(nextClipImage.count)\n".utf8)) || !peer.send(nextClipImage) {
+                    tlog.warning("video writer exit: clip image send failed errno=\(errno)")
+                    return
+                }
                 touchSent()
             }
             if clock.now - lastSent >= .seconds(1) {

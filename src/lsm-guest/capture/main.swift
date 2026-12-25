@@ -166,6 +166,8 @@ final class CaptureService {
 
     private let scene = WindowScene()
     private let waker = SceneWaker()
+    private let guestInput = GuestInput()
+    private let cursorTracker = CursorTracker()
     private let log = Logger(subsystem: "org.lsm.capture", category: "capture")
     private let samples = DispatchQueue(label: "org.lsm.capture.samples", qos: .userInitiated)
     private var active: [CGWindowID: Active] = [:]
@@ -178,8 +180,8 @@ final class CaptureService {
     private var resizePendingUntil = Date.distantPast
     private var idlePixelTimes: [Date] = []
     private var isIdleThrottled = false
-    // Protocol 2 (Linux asks with "VIDEO 2"): regions instead of whole frames, 60 frames a
-    // second, and the keyboard focus. Protocol 1 is what LSM before it understands.
+    // Protocol 3 (Linux asks with "VIDEO 3"): cursor shape ("M") and PNG clipboard ("CI") on top
+    // of protocol 2 (regions, 60 fps, keyboard focus). Protocol 1 is legacy whole frames at 20 fps.
     private var version = 1
     private let isSoftwareGPU: Bool = {
         guard let name = MTLCreateSystemDefaultDevice()?.name.lowercased() else { return true }
@@ -246,15 +248,6 @@ final class CaptureService {
         return focused ? 60 : 15
     }
 
-    private func pollClipboard(_ box: VideoMailbox) {
-        let pasteboard = NSPasteboard.general
-        guard pasteboard.changeCount != clipCount else { return }
-        clipCount = pasteboard.changeCount
-        if let text = pasteboard.string(forType: .string), text.utf8.count < 1_000_000 {
-            box.copy("C " + Data(text.utf8).base64EncodedString())
-        }
-    }
-
     private func recordFailure(for id: CGWindowID) -> Int {
         let count = (failed[id]?.count ?? 0) + 1
         let delays: [TimeInterval] = [2, 4, 8, 16, 30]
@@ -271,6 +264,8 @@ final class CaptureService {
             Task { await capture(peer, version: 1) }
         case "VIDEO 2":
             Task { await capture(peer, version: 2) }
+        case "VIDEO 3":
+            Task { await capture(peer, version: 3) }
         case "INPUT 1":
             Task {
                 // SSH and socket reads must not block AppKit or the capture callbacks.
@@ -288,10 +283,43 @@ final class CaptureService {
         }
     }
 
-    private func input(_ line: String) -> String {
+    private func pollClipboard(_ box: VideoMailbox) {
+        let pasteboard = NSPasteboard.general
+        guard pasteboard.changeCount != clipCount else { return }
+        clipCount = pasteboard.changeCount
+        // Pick one representation per pasteboard change; prefer plain text when present so a
+        // copy carrying both text and a rendered image never races into pasting as an image.
+        if let text = pasteboard.string(forType: .string) {
+            if text.utf8.count < 1_000_000 {
+                box.copy("C " + Data(text.utf8).base64EncodedString())
+            }
+            return
+        }
+        guard version >= 3 else { return }
+        var png: Data? = pasteboard.data(forType: .png)
+        if png == nil, let tiff = pasteboard.data(forType: .tiff),
+           let rep = NSBitmapImageRep(data: tiff) {
+            png = rep.representation(using: .png, properties: [:])
+        }
+        if let png, (1...16_777_216).contains(png.count) {
+            box.copyImage(png)
+        }
+    }
+
+    private func pollCursor(_ box: VideoMailbox) {
+        guard version >= 3 else { return }
+        if let shape = cursorTracker.pollChangedShape() {
+            box.cursor("M " + shape)
+        }
+    }
+
+    private func input(_ line: String) async -> String {
         guard let mailbox, !mailbox.stopped else { return "NO" }
         let parts = line.split(separator: " ")
         guard let cmd = parts.first else { return "NO" }
+        if cmd == "evrel" {
+            return guestInput.releaseAll()
+        }
         if cmd == "wake" {
             noteUserActivity()
             return "OK"
@@ -335,6 +363,34 @@ final class CaptureService {
             guard parts.count == 4, let x = Int(parts[2]), let y = Int(parts[3]),
                   let p = scene.point(id, x: x, y: y) else { return "NO" }
             return "OK \(Int(p.x)) \(Int(p.y))"
+        case "scroll":
+            noteUserActivity()
+            guard parts.count == 6, let x = Int(parts[2]), let y = Int(parts[3]),
+                  let dx = Int32(parts[4]), let dy = Int32(parts[5]) else { return "NO" }
+            return guestInput.scroll(scene: scene, wid: id, x: x, y: y, dx: dx, dy: dy)
+        case "btn":
+            // A click can open a menu or a window: look at the scene right after.
+            noteUserActivity(sceneWake: true)
+            guard parts.count == 6, let x = Int(parts[2]), let y = Int(parts[3]),
+                  let button = Int(parts[4]), let downInt = Int(parts[5]),
+                  (0...1).contains(downInt) else { return "NO" }
+            let res = await guestInput.button(scene: scene, wid: id, x: x, y: y, button: button, down: downInt == 1)
+            pollCursor(mailbox)
+            return res
+        case "move":
+            noteUserActivity()
+            guard parts.count == 4, let x = Int(parts[2]), let y = Int(parts[3]) else { return "NO" }
+            let res = guestInput.move(scene: scene, wid: id, x: x, y: y)
+            pollCursor(mailbox)
+            return res
+        case "evkey":
+            guard (4...5).contains(parts.count), let downInt = Int(parts[3]), (0...1).contains(downInt) else { return "NO" }
+            let qcode = String(parts[2])
+            let down = downInt == 1
+            let isRepeat = (parts.count == 5 && parts[4] == "1")
+            noteUserActivity(sceneWake: down && !isRepeat &&
+                             (guestInput.hasCommandModifier || qcode == "esc" || qcode == "ret"))
+            return guestInput.key(scene: scene, wid: id, qcode: qcode, down: down, isRepeat: isRepeat)
         default: return "NO"
         }
     }
@@ -376,6 +432,7 @@ final class CaptureService {
         DispatchQueue.global(qos: .userInitiated).async { box.write(to: peer) }
         var previous = ""
         clipCount = NSPasteboard.general.changeCount
+        cursorTracker.reset()
         let clipTask = Task { @MainActor [weak self] in
             while !Task.isCancelled && !box.stopped {
                 try? await Task.sleep(for: .milliseconds(350))
@@ -383,8 +440,18 @@ final class CaptureService {
                 self.pollClipboard(box)
             }
         }
+        let cursorTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled && !box.stopped {
+                try? await Task.sleep(for: .milliseconds(50))
+                guard !Task.isCancelled && !box.stopped, let self else { break }
+                if Date().timeIntervalSince(self.lastUserInput) <= 5 {
+                    self.pollCursor(box)
+                }
+            }
+        }
         defer {
             clipTask.cancel()
+            cursorTask.cancel()
         }
         var errors = 0
         var burst = Date.distantPast
@@ -439,7 +506,9 @@ final class CaptureService {
             }
         }
         clipTask.cancel()
+        cursorTask.cancel()
         waker.stop()
+        _ = guestInput.releaseAll()
         isIdleThrottled = false
         box.finish(drainNotice: true)
         let tearingDown = active.values.map { StreamBox(stream: $0.stream, output: $0.output) }

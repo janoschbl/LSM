@@ -241,6 +241,7 @@ int cmd_run(const std::vector<std::string>& apps, CaptureMode mode = configured_
     if (!ensure_running()) return 1;
     SdlPresenter view;
     view.set_inline_modals(setting("inline-modals") != "off");
+    view.set_background_clipboard(setting("background-clipboard") == "on");
     if (tiling_enabled()) {
         view.set_tiling(true);
         log_line("lsm", "window-mode = tiled (experimental): Hyprland tiles the windows; `lsm config window-mode floating` turns it off");
@@ -513,6 +514,10 @@ int cmd_config(const std::vector<std::string>& rest) {
         {"inline-modals", {"on", "off"},
          "on (experimental): show attached modal dialogs inside their app's window in independent capture.\n"
          "    off: show those dialogs in separate windows. Takes effect at the next `lsm run`."},
+        {"background-clipboard", {"off", "on"},
+         "off: sync copied text while an LSM window has the focus. on (Wayland, needs wl-clipboard): also sync\n"
+         "    in the background, with PNG images. Hands everything you copy on Linux to macOS, except entries\n"
+         "    marked as secret by a password manager, which wait for the focus. Takes effect at the next `lsm run`."},
         {"preload-apps", {"3", "0", "1", "2", "4", "5", "6", "7", "8", "9"},
          "how many of the Mac apps opened last to start hidden when the window session connects,\n"
          "    so opening them takes a fraction of a second. 0 turns it off. Costs memory in macOS."},
