@@ -116,8 +116,18 @@ EOF
     fi
 }
 
+run_root() {
+    if (( EUID == 0 )); then
+        "$@"
+    else
+        setup_sudo_shim
+        sudo "$@"
+    fi
+}
+
 install_pkg_list() {
-    local missing=() p distro_id="" distro_like=""
+    local missing=() resolved=() cands=() p cand found chosen candidate distro_id="" distro_like=""
+    local IFS_SAVE=$IFS
     if [[ -r /etc/os-release ]]; then
         distro_id=$(. /etc/os-release && echo "${ID:-}")
         distro_like=$(. /etc/os-release && echo "${ID_LIKE:-}")
@@ -125,11 +135,35 @@ install_pkg_list() {
     case " $distro_id $distro_like " in
         *" debian "*|*" ubuntu "*)
             for p in "$@"; do
-                dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing+=("$p")
+                found=0
+                IFS='|' read -r -a cands <<< "$p"
+                for cand in "${cands[@]}"; do
+                    if dpkg-query -W -f='${Status}' "$cand" 2>/dev/null | grep -q 'install ok installed'; then
+                        found=1
+                        break
+                    fi
+                done
+                (( found )) || missing+=("$p")
             done
             if (( ${#missing[@]} )); then
-                setup_sudo_shim
-                sudo apt-get update && sudo apt-get install -y "${missing[@]}"
+                run_root apt-get update || return 1
+                for p in "${missing[@]}"; do
+                    IFS='|' read -r -a cands <<< "$p"
+                    if (( ${#cands[@]} == 1 )); then
+                        chosen=${cands[0]}
+                    else
+                        chosen=${cands[${#cands[@]}-1]}
+                        for cand in "${cands[@]}"; do
+                            candidate=$(apt-cache policy "$cand" 2>/dev/null | awk '/^[[:space:]]*Candidate:/ { print $2; exit }' || true)
+                            if [[ -n $candidate && $candidate != "(none)" ]]; then
+                                chosen=$cand
+                                break
+                            fi
+                        done
+                    fi
+                    resolved+=("$chosen")
+                done
+                run_root apt-get install -y "${resolved[@]}" || return 1
             fi
             ;;
         *" fedora "*)
@@ -137,8 +171,7 @@ install_pkg_list() {
                 rpm -q --whatprovides "$p" >/dev/null 2>&1 || missing+=("$p")
             done
             if (( ${#missing[@]} )); then
-                setup_sudo_shim
-                sudo dnf install -y "${missing[@]}"
+                run_root dnf install -y "${missing[@]}" || return 1
             fi
             ;;
         *" arch "*|*" cachyos "*)
@@ -146,11 +179,12 @@ install_pkg_list() {
                 pacman -Qq "$p" >/dev/null 2>&1 || pacman -Qqg "$p" >/dev/null 2>&1 || missing+=("$p")
             done
             if (( ${#missing[@]} )); then
-                setup_sudo_shim
-                sudo pacman -S --needed --noconfirm "${missing[@]}"
+                run_root pacman -S --needed --noconfirm "${missing[@]}" || return 1
             fi
             ;;
     esac
+    IFS=$IFS_SAVE
+    return 0
 }
 
 # Runtime libraries and host setup matching Reims's scripts/install-ctl.sh --yes for Linux.
@@ -164,24 +198,33 @@ setup_prebuilt_host() {
     step=3; last="Checking Reims runtime libraries and host setup"; state running 3 "$last"
     case " $distro_id $distro_like " in
         *" debian "*|*" ubuntu "*)
-            install_pkg_list curl ca-certificates libglib2.0-0 libpixman-1-0 libslirp0 zlib1g libfdt1 \
-                libpipewire-0.3-0 libpulse0 libasound2 libusb-1.0-0 libspice-server1 libgnutls30 \
-                libvulkan1 vulkan-tools libx11-6 libxext6 libxrandr2 libxcursor1 libxi6 libxfixes3 \
-                libxss1 libxtst6 libxkbcommon0 libwayland-client0 libdecor-0-0 libegl1 libgl1 \
-                libdrm2 libgbm1 libdbus-1-3 libudev1 libgtk-3-0 || true
+            install_pkg_list curl ca-certificates "libglib2.0-0t64|libglib2.0-0" libpixman-1-0 libslirp0 zlib1g libfdt1 \
+                "libpipewire-0.3-0t64|libpipewire-0.3-0" libpulse0 "libasound2t64|libasound2" libusb-1.0-0 libspice-server1 \
+                "libgnutls30t64|libgnutls30" libzstd1 libvulkan1 vulkan-tools libx11-6 libxext6 libxrandr2 libxcursor1 \
+                libxi6 libxfixes3 libxss1 libxtst6 libxkbcommon0 libwayland-client0 libdecor-0-0 libegl1 libgl1 \
+                libdrm2 libgbm1 libdbus-1-3 libudev1 "libgtk-3-0t64|libgtk-3-0" || {
+                last="Failed to install Reims runtime libraries"
+                return 1
+            }
             ;;
         *" fedora "*)
             install_pkg_list curl ca-certificates glib2 pixman libslirp zlib libfdt pipewire-libs \
-                pulseaudio-libs alsa-lib libusb1 spice-server gnutls vulkan-loader vulkan-tools \
+                pulseaudio-libs alsa-lib libusb1 spice-server gnutls libzstd vulkan-loader vulkan-tools \
                 libX11 libXext libXrandr libXcursor libXi libXfixes libXScrnSaver libXtst \
-                libxkbcommon wayland-client libdecor libglvnd-egl libglvnd-glx libdrm mesa-libgbm \
-                dbus-libs systemd-libs gtk3 || true
+                libxkbcommon libwayland-client libdecor libglvnd-egl libglvnd-glx libdrm mesa-libgbm \
+                dbus-libs systemd-libs gtk3 || {
+                last="Failed to install Reims runtime libraries"
+                return 1
+            }
             ;;
         *" arch "*|*" cachyos "*)
             install_pkg_list curl ca-certificates glib2 pixman libslirp zlib dtc pipewire libpulse \
-                alsa-lib libusb spice gnutls vulkan-icd-loader vulkan-tools libx11 libxext libxrandr \
+                alsa-lib libusb spice gnutls zstd vulkan-icd-loader vulkan-tools libx11 libxext libxrandr \
                 libxcursor libxi libxfixes libxss libxtst libxkbcommon wayland libdecor mesa libdrm \
-                dbus systemd-libs gtk3 || true
+                dbus systemd-libs gtk3 || {
+                last="Failed to install Reims runtime libraries"
+                return 1
+            }
             ;;
         *)
             echo "note: $distro_id is neither Debian/Ubuntu, Fedora nor Arch/CachyOS; ensure QEMU/Vulkan runtime libraries are installed."
@@ -203,8 +246,7 @@ setup_prebuilt_host() {
         elif [[ $group == root ]]; then
             echo "warning: only root can open /dev/udmabuf; add a udev rule giving udmabuf to the kvm group (MODE=\"0660\")." >&2
         else
-            setup_sudo_shim
-            sudo usermod -aG "$group" "$USER" || echo "warning: could not add $USER to $group" >&2
+            run_root usermod -aG "$group" "$USER" || echo "warning: could not add $USER to $group" >&2
             echo "Added $USER to $group for /dev/udmabuf (log out and back in for it to take effect)."
         fi
     fi
@@ -227,15 +269,26 @@ setup_prebuilt_host() {
     fi
 
     local usb_rule_file=/etc/udev/rules.d/70-reims-ctl-usb.rules
+    local usb_rule_header='# reims-ctl: USB devices for VMs (reims-ctl usb --help)'
     local usb_rule='SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{bDeviceClass}!="09", GROUP="kvm", MODE="0664", TAG+="uaccess"'
-    if [[ ! -f $usb_rule_file ]] || ! grep -qsxF "$usb_rule" "$usb_rule_file" 2>/dev/null; then
-        setup_sudo_shim
-        if printf '# reims-ctl: USB devices for VMs (reims-ctl usb --help)\n%s\n' "$usb_rule" | sudo tee "$usb_rule_file" >/dev/null; then
-            sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=usb || true
+    local usb_hold_rule='SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{USBMUX_SUPPORTED}=="1", ATTR{serial}=="?*", TEST=="/run/user/*/reims-ctl/usb-hold/$attr{serial}", ENV{SYSTEMD_WANTS}="", ENV{USBMUX_SUPPORTED}=""'
+    local foreign="" line
+    if [[ -e $usb_rule_file ]]; then
+        foreign=$(grep -vxF -e "$usb_rule_header" -e "$usb_rule" -e "$usb_hold_rule" "$usb_rule_file" 2>/dev/null || true)
+    fi
+    if [[ -e $usb_rule_file && -n $foreign ]]; then
+        for line in "$usb_rule" "$usb_hold_rule"; do
+            grep -qsxF "$line" "$usb_rule_file" 2>/dev/null ||
+                echo "warning: $usb_rule_file holds lines LSM did not write, leaving it untouched; add this line yourself: $line" >&2
+        done
+    elif ! grep -qsxF "$usb_rule" "$usb_rule_file" 2>/dev/null || ! grep -qsxF "$usb_hold_rule" "$usb_rule_file" 2>/dev/null; then
+        if printf '%s\n%s\n%s\n' "$usb_rule_header" "$usb_rule" "$usb_hold_rule" | run_root tee "$usb_rule_file" >/dev/null; then
+            run_root udevadm control --reload && run_root udevadm trigger --subsystem-match=usb || true
         else
             echo "warning: could not install $usb_rule_file for USB passthrough." >&2
         fi
     fi
+    return 0
 }
 
 # Verify we are not clobbering an existing non-LSM binary/wrapper (such as Reims's get.sh wrapper).
@@ -255,9 +308,30 @@ check_managed_bin_slot() {
     return 1
 }
 
-# Check staged binaries BEFORE switching any symlink so older glibc hosts fall back to source build.
-probe_staged_binaries() {
-    local stage_dir=$1 needs has err_out
+# Remove only LSM-managed prebuilt symlinks (pointing into ~/.local/opt/reims-vgpu*) so a
+# subsequent source build in ~/.cargo/bin takes precedence without touching user wrappers.
+remove_managed_prebuilt_links() {
+    local b dst target
+    for b in reims-ctl reims-restore reims-util; do
+        dst="$HOME/.local/bin/$b"
+        if [[ -L $dst ]]; then
+            target=$(readlink "$dst" 2>/dev/null || true)
+            if [[ $target == "$HOME/.local/opt/reims-vgpu"* ]]; then
+                rm -f -- "$dst"
+            fi
+        fi
+    done
+    if [[ -L "$HOME/.local/opt/reims-vgpu" ]]; then
+        target=$(readlink "$HOME/.local/opt/reims-vgpu" 2>/dev/null || true)
+        if [[ $target == "$HOME/.local/opt/reims-vgpu-"* ]]; then
+            rm -f -- "$HOME/.local/opt/reims-vgpu"
+        fi
+    fi
+}
+
+# Check declared glibc floor BEFORE installing runtime libraries or switching links.
+check_staged_glibc() {
+    local stage_dir=$1 needs has
     if [[ -f "$stage_dir/THIRD-PARTY.txt" ]]; then
         needs=$(sed -n 's/^- glibc \([0-9.]*\) or later.*/\1/p' "$stage_dir/THIRD-PARTY.txt" 2>/dev/null | head -n 1 || true)
         has=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc //p' || true)
@@ -271,6 +345,12 @@ probe_staged_binaries() {
         echo "error: $last" >&2
         return 1
     fi
+    return 0
+}
+
+# Run staged binaries AFTER runtime libraries are installed and BEFORE switching any symlink.
+probe_staged_binaries() {
+    local stage_dir=$1 err_out
     if ! err_out=$("$stage_dir/bin/reims-ctl" --version 2>&1); then
         echo "Staged reims-ctl cannot run on this system ($err_out); falling back to source build." >&2
         return 2
@@ -291,12 +371,12 @@ probe_staged_binaries() {
 install_prebuilt_reims() {
     [[ ${LSM_BUILD_FROM_SOURCE:-} == 1 ]] && return 2
     [[ $(uname -m) == x86_64 ]] || return 2
+    # Custom REIMS_REF or REIMS_REPO always builds that ref/repo from source.
+    if [[ -n ${REIMS_REF:-} || -n ${REIMS_REPO:-} ]]; then
+        return 2
+    fi
 
     local want_tag="" pinned_sha=""
-    local custom_ref=0 custom_repo=0
-    [[ -n ${REIMS_REF:-} && $ref != "$default_ref" ]] && custom_ref=1
-    [[ -n ${REIMS_REPO:-} && $repo != "$default_repo" ]] && custom_repo=1
-
     if [[ -n ${REIMS_TAG:-} ]]; then
         want_tag=$REIMS_TAG
         if [[ $want_tag == "$pinned_prebuilt_tag" ]]; then
@@ -307,11 +387,11 @@ install_prebuilt_reims() {
     elif (( prebuilt )); then
         want_tag=$pinned_prebuilt_tag
         pinned_sha=$pinned_prebuilt_sha256_x86_64
-    elif (( ! custom_ref && ! custom_repo )) && [[ $ref == "$pinned_prebuilt_ref" ]]; then
+    elif [[ $ref == "$pinned_prebuilt_ref" ]]; then
         want_tag=$pinned_prebuilt_tag
         pinned_sha=$pinned_prebuilt_sha256_x86_64
     else
-        # Default pinned commit (or custom REIMS_REF/REIMS_REPO) uses the source build.
+        # Default pinned commit uses the source build.
         return 2
     fi
 
@@ -384,7 +464,7 @@ install_prebuilt_reims() {
     if [[ -n $cur_ctl && -L "$HOME/.local/bin/reims-ctl" && -d "$opt_dir/qemu/bin" ]]; then
         cur_ver=$("$cur_ctl" --version 2>/dev/null || true)
         if [[ $cur_ver == *"$tag"* ]]; then
-            setup_prebuilt_host
+            setup_prebuilt_host || return 1
             echo "Reims is already at ${tag}."
             return 0
         fi
@@ -417,7 +497,7 @@ install_prebuilt_reims() {
 
     local stage_dir="${opt_dir}.tmp.$$"
     rm -rf -- "$stage_dir"
-    if ! mkdir -p "$stage_dir" "$HOME/.local/opt" "$HOME/.local/bin" "$HOME/.local/share/reims-ctl/qemu"; then
+    if ! mkdir -p "$stage_dir" "$HOME/.local/opt" "$HOME/.local/bin"; then
         (( cleanup_tar )) && rm -f -- "$tmp_tar"
         last="Could not create installation directories under $HOME/.local"
         return 1
@@ -430,7 +510,23 @@ install_prebuilt_reims() {
     fi
     (( cleanup_tar )) && rm -f -- "$tmp_tar"
 
-    # Run the staged reims-ctl and QEMU before moving/linking anything.
+    # 1. Check glibc floor before installing runtime libraries.
+    local check_rc=0
+    check_staged_glibc "$stage_dir" || check_rc=$?
+    if (( check_rc != 0 )); then
+        rm -rf -- "$stage_dir"
+        return "$check_rc"
+    fi
+
+    # 2. Install runtime libraries and run host checks before probing QEMU.
+    local host_rc=0
+    setup_prebuilt_host || host_rc=$?
+    if (( host_rc != 0 )); then
+        rm -rf -- "$stage_dir"
+        return "$host_rc"
+    fi
+
+    # 3. Run the staged reims-ctl and QEMU before moving/linking anything.
     local probe_rc=0
     probe_staged_binaries "$stage_dir" || probe_rc=$?
     if (( probe_rc != 0 )); then
@@ -457,14 +553,7 @@ install_prebuilt_reims() {
             fi
         fi
     done
-    if [[ -d "$opt_dir/qemu" ]]; then
-        if ! ln -sfn "$opt_dir/qemu" "$HOME/.local/share/reims-ctl/qemu/current"; then
-            last="Failed to link $HOME/.local/share/reims-ctl/qemu/current"
-            return 1
-        fi
-    fi
 
-    setup_prebuilt_host
     if ! "$HOME/.local/bin/reims-ctl" --version >/dev/null 2>&1; then
         last="Linked reims-ctl at $HOME/.local/bin/reims-ctl failed verification"
         return 1
@@ -480,15 +569,14 @@ build_from_source() {
         source_ref=master
     fi
 
-    setup_sudo_shim
     # Reims's installer needs git and curl before it can install the rest.
     step=1; last="Installing git and curl"; state running 1 "$last"
     if ! command -v git >/dev/null || ! command -v curl >/dev/null; then
         . /etc/os-release
         case " ${ID:-} ${ID_LIKE:-} " in
-            *" debian "*|*" ubuntu "*) sudo apt-get update && sudo apt-get install -y git curl ca-certificates ;;
-            *" fedora "*) sudo dnf install -y git-core curl ca-certificates ;;
-            *" arch "*|*" cachyos "*) sudo pacman -S --needed --noconfirm git curl ca-certificates ;;
+            *" debian "*|*" ubuntu "*) run_root apt-get update && run_root apt-get install -y git curl ca-certificates ;;
+            *" fedora "*) run_root dnf install -y git-core curl ca-certificates ;;
+            *" arch "*|*" cachyos "*) run_root pacman -S --needed --noconfirm git curl ca-certificates ;;
             *) fail "Install git and curl for ${ID:-this distro}, then try again." ;;
         esac
     fi
@@ -505,8 +593,10 @@ build_from_source() {
     git -C "$checkout" checkout -q --detach FETCH_HEAD
 
     step=3; last="Building Reims and QEMU. This takes 20 to 60 minutes"; state running 3 "$last"
+    setup_sudo_shim
     # --yes installs what it needs through sudo, which the shim above makes a window.
     "$checkout/scripts/install-ctl.sh" --yes
+    remove_managed_prebuilt_links
 }
 
 prebuilt_rc=0
