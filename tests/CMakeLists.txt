@@ -27,6 +27,11 @@ target_link_libraries(lsm-capture-frame-test PRIVATE lsm-capture-frame)
 add_test(NAME capture-frame COMMAND lsm-capture-frame-test)
 
 find_package(SDL3 REQUIRED CONFIG)
+add_executable(lsm-direct-input-clipboard-test direct_input_clipboard.cpp ${PROJECT_SOURCE_DIR}/src/lsm/sdl_presenter.cpp)
+target_compile_options(lsm-direct-input-clipboard-test PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+target_link_libraries(lsm-direct-input-clipboard-test PRIVATE lsm-session SDL3::SDL3)
+add_test(NAME direct-input-clipboard COMMAND lsm-direct-input-clipboard-test)
+
 add_executable(lsm-host-invariants-test host_invariants.cpp ${PROJECT_SOURCE_DIR}/src/lsm/sdl_presenter.cpp)
 target_compile_options(lsm-host-invariants-test PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 target_link_libraries(lsm-host-invariants-test PRIVATE lsm-session SDL3::SDL3)
