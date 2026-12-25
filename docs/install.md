@@ -108,7 +108,7 @@ On Omarchy, install the build tools first, then use the installer above, or buil
 from Git against Arch's own SDL3 and GTK 4:
 
 ```sh
-sudo pacman -S --needed sdl3 gtk4 lz4 pkgconf cmake ninja gcc openssh
+sudo pacman -S --needed sdl3 gtk4 lz4 wayland pkgconf cmake ninja gcc openssh
 git clone https://github.com/janoschbl/LSM.git
 cd LSM/packaging/arch
 makepkg -si
