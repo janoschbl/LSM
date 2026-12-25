@@ -156,13 +156,24 @@ bool CaptureConnection::line(std::string& out, const std::atomic<bool>& running,
 }
 
 bool CaptureConnection::payload(std::string& out, size_t size, const std::atomic<bool>& running, int timeout) {
+    std::string_view view;
+    if (!payload_view(view, size, running, timeout)) return false;
+    out.assign(view.data(), view.size());
+    consume(size);
+    return true;
+}
+
+bool CaptureConnection::payload_view(std::string_view& out, size_t size, const std::atomic<bool>& running, int timeout) {
     const auto deadline = now_ms() + timeout;
     while (buffer_.size() - offset_ < size)
         if (!fill(running, deadline)) return false;
-    out.assign(buffer_, offset_, size);
+    out = std::string_view(buffer_.data() + offset_, size);
+    return true;
+}
+
+void CaptureConnection::consume(size_t size) {
     offset_ += size;
     compact();
-    return true;
 }
 
 int install_capture_helper(int port) {

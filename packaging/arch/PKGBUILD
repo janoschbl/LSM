@@ -16,7 +16,7 @@ arch=('x86_64')
 url='https://github.com/janoschbl/LSM'
 # The repository has no license file yet.
 license=('LicenseRef-unknown')
-depends=('gcc-libs' 'glibc' 'gtk4' 'openssh' 'sdl3' 'lz4' 'hicolor-icon-theme')
+depends=('gcc-libs' 'glibc' 'gtk4' 'openssh' 'sdl3' 'lz4' 'wayland' 'hicolor-icon-theme')
 makedepends=('cmake' 'git' 'ninja' 'pkgconf')
 optdepends=('vulkan-icd-loader: Reims renders macOS through Vulkan')
 provides=("$_name")
