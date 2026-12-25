@@ -9,6 +9,7 @@
 | `window-mode` | `floating` (default), `tiled` | `tiled` is experimental. Hyprland tiles macOS windows like any other app. See [Tiling](hyprland.md#tile-app-windows-experimental). |
 | `capture-mode` | `desktop-crop` (default), `independent` | Stream each Mac window separately and match its size to Linux. See [Independent capture](hyprland.md#independent-window-capture). |
 | `inline-modals` | `on` (default), `off` | Experimental. In independent capture, attached dialogs such as Save stay inside their app's window. `off` restores separate dialog windows. |
+| `background-clipboard` | `off` (default), `on` | `off` syncs copied text while an LSM window has the focus. `on` also syncs in the background and adds PNG images. It hands everything you copy on Linux to macOS, except entries your password manager marks as secret, which still wait for the focus. Needs Wayland and `wl-clipboard`. |
 | `start-at-login` | `no` (default), `yes` | Starts macOS when you log in, so Mac apps open in seconds. Writes `~/.config/autostart/lsm.desktop`, or an `exec-once` hook on Hyprland without uwsm. |
 
 The LSM app and `lsm app` also keep these in the same file. Change them through the app or `lsm app`, which also update the files that depend on them:

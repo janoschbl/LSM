@@ -305,7 +305,7 @@ bool SdlPresenter::init(std::string& err) {
     std::signal(SIGTERM, on_signal);
     const char* drv = SDL_GetCurrentVideoDriver();
     const bool wayland = (drv && std::strcmp(drv, "wayland") == 0) || std::getenv("WAYLAND_DISPLAY");
-    if (wayland) {
+    if (wayland && background_clipboard_) {
         has_wl_copy_ = cmd_on_path("wl-copy");
         has_wl_paste_ = cmd_on_path("wl-paste");
         if (has_wl_copy_) wl_clip_write_t_ = std::thread(&SdlPresenter::wl_clipboard_writer, this);
@@ -1286,7 +1286,8 @@ void SdlPresenter::handle(const SDL_Event& e) {
                     {
                         std::lock_guard<std::mutex> lk(clip_mu_);
                         if (s != last_clip_) {
-                            last_clip_ = s;
+                            // Not connected: it isn't sent, so offer it again at the next focus.
+                            if (streamer_->watching()) last_clip_ = s;
                             changed = true;
                         }
                     }

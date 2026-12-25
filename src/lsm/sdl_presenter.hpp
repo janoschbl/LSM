@@ -27,6 +27,8 @@ public:
     // Experimental (window-mode = tiled): Hyprland tiles the windows and macOS follows.
     void set_tiling(bool on) { tiling_ = on; }
     void set_inline_modals(bool on) { inline_modals_ = on; }
+    // Wayland: sync text and PNG through wl-clipboard, also while no LSM window has the focus.
+    void set_background_clipboard(bool on) { background_clipboard_ = on; }
 
     // Presenter (any thread)
     void upsert(const GuestWindow& g, double scale) override;
@@ -150,6 +152,7 @@ private:
 
     bool tiling_ = false;
     bool inline_modals_ = true;
+    bool background_clipboard_ = false;
     std::mutex tile_mu_;
     std::condition_variable tile_cv_;
     bool tile_kick_ = false, tile_stop_ = false;
