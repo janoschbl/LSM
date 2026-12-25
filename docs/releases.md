@@ -14,11 +14,11 @@ prereleases. Only Omarchy has been tested with real hardware.
 
 ## What happens on each event
 
-| Event | GitHub Actions (`release.yml`) | Depot CI (`linux-preview.yml`) |
-| --- | --- | --- |
-| Pull request to `dev` or `main` | Build all packages, smoke test them in 7 distros | Same build and smoke test |
-| Push to `dev` | Nothing | Build and smoke test |
-| Push to `main` | Build, smoke test, tag `vX.Y.Z-alpha.N`, publish the prerelease, attest the files, then dispatch Depot | Runs when GitHub dispatches it on the new tag |
+| Event | GitHub Actions (`release.yml`) |
+| --- | --- |
+| Pull request to `dev` or `main` | Build all packages, smoke test them in 7 distros |
+| Push to `dev` | Nothing |
+| Push to `main` | Build, smoke test, tag `vX.Y.Z-alpha.N`, publish the prerelease and attest the files |
 
 `X.Y.Z` comes from `project(LSM VERSION ...)` in `CMakeLists.txt`. `N` counts up from the highest
 existing `vX.Y.Z-alpha.*` tag. To start a new version, change the version in `CMakeLists.txt`.
@@ -39,13 +39,3 @@ Each smoke job runs `packaging/linux/smoke.sh` in a clean container:
 
 The checks do not start a VM, use KVM, or touch a GPU, so a passing release can still fail to boot
 macOS. That is why every release is marked alpha.
-
-## Turn on the Depot dispatch
-
-The `depot` job needs a Depot organization API token in the repository secret `DEPOT_TOKEN`.
-Without it the job logs a warning and the release still publishes. Depot CI also needs the
-**Depot Code Access** GitHub app on this repository.
-
-```sh
-gh secret set DEPOT_TOKEN -R janoschbl/LSM
-```

@@ -8,7 +8,7 @@ These exist, but are not verified on real hardware outside Omarchy.
 
 - **Release packages.** Every push to `main` builds a `.deb`, an `.rpm`, an AppImage and a `.tar.gz` and publishes them as a [GitHub prerelease](https://github.com/janoschbl/LSM/releases). See [Releases](releases.md).
 - **Setup guide in the LSM app.** The first setup needs no terminal. The guide checks the PC, takes the folder and Apple's license, and shows the download and each step. See [Set up macOS](setup.md#from-the-lsm-app). Tested against a stand-in for reims-ctl; a full run on a fresh PC is still to do. The Reims install button (`lsm prepare`) is untested against the real build.
-- **Automated install checks** in Ubuntu 22.04, 24.04 and 26.04, Debian 12 and 13, and Fedora 43 and 45 containers, on GitHub Actions and on Depot CI.
+- **Automated install checks** in Ubuntu 22.04, 24.04 and 26.04, Debian 12 and 13, and Fedora 43 and 45 containers, on GitHub Actions.
 
 ## Next
 
