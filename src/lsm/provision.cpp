@@ -404,16 +404,21 @@ bool Provisioner::step_wait_first_boot(bool resumed) {
             tracker.restarted = true;
             say("the installer restarted the runtime");
         }
-        // Setup Assistant turns the display off after a few minutes: a black screen then
-        // hides the finished install. A pointer nudge wakes it (and does nothing otherwise).
-        if (tracker.restarted && lit >= 0 && lit < 0.01) {
+        // Setup Assistant turns the display off after a few minutes: a black screen then hides
+        // the finished install and would also reset the continuous-UI timer. Nudge the pointer on
+        // every tick once the UI timer is running (to prevent display sleep) and whenever a dark
+        // screen appears after restart (to wake it).
+        if (tracker.restarted && ((lit >= 0 && lit < 0.01) || tracker.ui_since_ms > 0)) {
+            const bool was_dark = lit >= 0 && lit < 0.01;
             QmpClient q(vm_dir_ + "/qmp.sock");
             std::string r;
             for (int x : {16000, 16400, 16000})
                 q.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"abs\",\"data\":{\"axis\":\"x\",\"value\":" +
                           std::to_string(x) + "}},{\"type\":\"abs\",\"data\":{\"axis\":\"y\",\"value\":16000}}]}}", r, 1000);
-            sleep_ms(1500);
-            lit = lit_fraction();
+            if (was_dark) {
+                sleep_ms(1500);
+                lit = lit_fraction();
+            }
         }
         // A real screen (many colours: Setup Assistant, a login window), not the installer's flat
         // grey or black phases, and not Recovery's Terminal.
@@ -499,12 +504,6 @@ bool Provisioner::boot_into_recovery() {
             prev = sig;
             if (settled < 3) continue;
             for (int tries = 0; tries < 3 && !opened; ++tries) {
-                if (tries == 1) {
-                    say("Recovery may be waiting on the language picker, pressing Return");
-                    q.key("ret");
-                    sleep_ms(8000);
-                    signature(sig);
-                }
                 uint64_t before = sig, after = 0;
                 q.key("esc");
                 sleep_ms(800);

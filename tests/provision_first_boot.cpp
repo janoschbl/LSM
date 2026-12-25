@@ -77,6 +77,7 @@ int main() {
         FirstBootTracker t(10 * kGiB, 0, false);
         t.restarted = true;
         check(!t.update(0, 500000, 0.8, 0x1234, false), "du failure (0 bytes) does not wrap around");
+        check(!t.update(0, 760000, 0.8, 0x1234, false), "du failure (0 bytes) never counts as growth");
     }
 
     if (failures) {
