@@ -1,6 +1,8 @@
 #include "streamer.hpp"
 #include "qmp.hpp"
 
+#include <lz4.h>
+
 #include <algorithm>
 #include <cstring>
 #include <memory>
@@ -11,6 +13,7 @@
 namespace lsm::lnx {
 namespace {
 constexpr char kDisconnected[] = "\x01";
+constexpr int64_t kResizeRetryMs = 250, kResizeRefusedMs = 2000;
 
 std::string key_event(const std::string& code, bool down) {
     return std::string("{\"type\":\"key\",\"data\":{\"down\":") + (down ? "true" : "false") +
@@ -22,6 +25,12 @@ std::string button_event(const std::string& button, bool down) {
            ",\"button\":\"" + button + "\"}}";
 }
 constexpr const char* kButtons[] = {"left", "right", "middle"};
+}
+
+bool resize_rejected_by_app(int req_w, int req_h, int actual_w, int actual_h, int screen_w, int screen_h) {
+    const int cap_w = screen_w > 0 ? std::min(req_w, screen_w) : req_w;
+    const int cap_h = screen_h > kMenuBarPt ? std::min(req_h, screen_h - kMenuBarPt) : req_h;
+    return std::abs(actual_w - cap_w) > 16 || std::abs(actual_h - cap_h) > 16;
 }
 
 std::string Streamer::capture_error() const {
@@ -45,6 +54,27 @@ void Streamer::independent_watch() {
     // LSM_PROTOCOL=1 behaves like LSM before protocol 2 (for comparisons).
     const int newest = env("PROTOCOL") == "1" ? 1 : 2;
     int version = newest;
+    auto decode_frame_view = [](const CaptureFrame& hdr, std::string_view view, std::vector<uint8_t>& pixels) {
+        if (view.size() != hdr.size) return false;
+        const size_t raw = size_t(hdr.w) * size_t(hdr.h) * 4;
+        pixels.resize(raw);
+        if (!hdr.compressed) {
+            std::memcpy(pixels.data(), view.data(), raw);
+            return true;
+        }
+        return LZ4_decompress_safe(view.data(), reinterpret_cast<char*>(pixels.data()),
+                                   static_cast<int>(hdr.size), static_cast<int>(raw)) == static_cast<int>(raw);
+    };
+    auto decode_region_view = [](const CaptureRegion& reg, std::string_view view, uint8_t* out) {
+        if (view.size() != reg.size) return false;
+        const int raw = reg.w * reg.h * 4;
+        if (!reg.compressed) {
+            std::memcpy(out, view.data(), reg.size);
+            return true;
+        }
+        return LZ4_decompress_safe(view.data(), reinterpret_cast<char*>(out),
+                                   static_cast<int>(reg.size), raw) == raw;
+    };
     while (running()) {
         if (vm_paused_.load()) {
             std::unique_lock lk(pause_mu_);
@@ -87,13 +117,14 @@ void Streamer::independent_watch() {
                     log_line("capture", line.substr(2));
                 } else if (line.starts_with("F ")) {
                     CaptureFrame header;
-                    std::string bytes;
+                    std::string_view view;
                     std::vector<uint8_t> pixels;
-                    if (!header.parse(line) || !video.payload(bytes, header.size, capture_active_, 5000) ||
-                        !header.decode(bytes, pixels)) {
+                    if (!header.parse(line) || !video.payload_view(view, header.size, capture_active_, 5000) ||
+                        !decode_frame_view(header, view, pixels)) {
                         error = "invalid independent frame; reconnecting";
                         break;
                     }
+                    video.consume(header.size);
                     Win window;
                     if (!lookup(header.wid, window)) continue;
                     if (window.normal()) keep_title_rows(header.wid, header.w, header.h, pixels.data(), 0, 0, header.w, header.h);
@@ -104,22 +135,24 @@ void Streamer::independent_watch() {
                     }
                     out_.present(header.wid, header.w, header.h, std::move(pixels));
                 } else if (line.starts_with("R ")) {
-                    // Changed regions only: each is decoded into one buffer, rect after rect.
+                    // Changed regions only: zero-copy decode directly from the receive buffer.
                     RegionFrame frame;
                     if (!frame.parse(line)) { error = "invalid region frame (" + line.substr(0, 60) + "); reconnecting"; break; }
                     std::vector<PixelRect> rects;
+                    rects.reserve(static_cast<size_t>(frame.count));
                     std::vector<uint8_t> pixels;
-                    std::string bytes;
                     for (int i = 0; i < frame.count && error.empty(); ++i) {
                         CaptureRegion region;
+                        std::string_view view;
                         if (!video.line(line, capture_active_, 5000, 256) || !region.parse(line, frame.w, frame.h) ||
-                            !video.payload(bytes, region.size, capture_active_, 5000)) {
+                            !video.payload_view(view, region.size, capture_active_, 5000)) {
                             error = "invalid region; reconnecting";
                             break;
                         }
                         const size_t at = pixels.size();
                         pixels.resize(at + size_t(region.w) * region.h * 4);
-                        if (!region.decode(bytes, pixels.data() + at)) { error = "invalid region data; reconnecting"; break; }
+                        if (!decode_region_view(region, view, pixels.data() + at)) { error = "invalid region data; reconnecting"; break; }
+                        video.consume(region.size);
                         rects.push_back({region.x, region.y, region.w, region.h});
                     }
                     if (!error.empty()) break;
@@ -286,11 +319,16 @@ void Streamer::independent_input() {
         return reply;
     };
 
+    // Resizes macOS refused. Right after a connection or an app start it refuses them for a
+    // moment, so ask again before concluding that the app has a fixed size.
+    struct Refused { Input event; int64_t since = 0, retry_at = 0; };
+    std::unordered_map<uint32_t, Refused> refused;
     while (running()) {
         if (vm_paused_.load()) {
             relay.reset();
             keys.clear();
             buttons.clear();
+            refused.clear();
             std::unique_lock plk(pause_mu_);
             pause_cv_.wait(plk, [&] { return !vm_paused_.load() || !running(); });
             continue;
@@ -298,9 +336,17 @@ void Streamer::independent_input() {
         Input event{Input::Release};
         {
             std::unique_lock lock(in_mu_);
-            in_cv_.wait_for(lock, std::chrono::milliseconds(200), [&] { return !target_q_.empty() || !running() || vm_paused_.load(); });
+            in_cv_.wait_for(lock, std::chrono::milliseconds(refused.empty() ? 200 : 50),
+                            [&] { return !target_q_.empty() || !running() || vm_paused_.load(); });
             if (!running()) break;
             if (vm_paused_.load()) continue;
+            const auto now = now_ms();
+            const auto due = std::find_if(refused.begin(), refused.end(),
+                                          [&](const auto& entry) { return entry.second.retry_at <= now; });
+            if (!watching()) refused.clear();
+            else if (due != refused.end() && std::none_of(target_q_.begin(), target_q_.end(), [&](const Input& queued) {
+                         return queued.kind == Input::Resize && queued.wid == due->first; }))
+                target_q_.push_front(due->second.event);
             if (target_q_.empty()) {
                 if (!watching()) { lock.unlock(); relay.reset(); release(); }
                 continue;
@@ -312,7 +358,33 @@ void Streamer::independent_input() {
         auto authorize = [&](const std::string& operation) { return request(operation + " " + id) == "OK"; };
         if (event.kind == Input::Release) { release(); continue; }
         if (event.kind == Input::Resize) {
-            request("resize " + id + " " + std::to_string(event.x) + " " + std::to_string(event.y));
+            const std::string reply = request("resize " + id + " " + std::to_string(event.x) + " " + std::to_string(event.y));
+            const auto entry = refused.find(event.wid);
+            if (reply == "NO") {
+                Win window;
+                int sw = 0, sh = 0;
+                {
+                    std::lock_guard lock(mu_);
+                    sw = screen_w_;
+                    sh = screen_h_;
+                }
+                if (!lookup(event.wid, window) || !window.normal() ||
+                    !resize_rejected_by_app(event.x, event.y, window.w, window.h, sw, sh)) {
+                    if (entry != refused.end()) refused.erase(entry);
+                    continue;
+                }
+                const auto now = now_ms();
+                const auto since = entry == refused.end() ? now : entry->second.since;
+                if (now - since >= kResizeRefusedMs) {
+                    refused.erase(entry);
+                    out_.arranged(event.wid, false);
+                } else {
+                    refused[event.wid] = {event, since, now + kResizeRetryMs};
+                }
+            } else if (entry != refused.end()) {
+                // "OK", or no answer: the connection is gone and a new one starts over.
+                refused.erase(entry);
+            }
             continue;
         }
         if (event.kind == Input::Focus) { authorize("focus"); continue; }
