@@ -26,6 +26,8 @@ add_executable(lsm-capture-frame-test capture_frame.cpp)
 target_link_libraries(lsm-capture-frame-test PRIVATE lsm-capture-frame)
 add_test(NAME capture-frame COMMAND lsm-capture-frame-test)
 
+add_test(NAME prepare-prebuilt COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/prepare_prebuilt.sh ${PROJECT_SOURCE_DIR}/src/lsm/lsm-prepare.sh)
+
 # Benchmarks against a running macOS runtime (not run by ctest).
 add_executable(lsm-capture-check bench/capture_check.cpp)
 target_compile_options(lsm-capture-check PRIVATE -Wall -Wextra)

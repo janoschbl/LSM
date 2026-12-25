@@ -84,8 +84,14 @@ git clone https://github.com/steelbrain/reims-vgpu
 reims-vgpu/scripts/install-ctl.sh
 ```
 
-`lsm prepare` installs the Reims commit LSM was tested against. Set `REIMS_REF=master` to take
-the newest one instead.
+`lsm prepare` installs the Reims commit LSM was tested against (`eadc8b4`) from source by default.
+
+Optional modes:
+
+- `lsm prepare --prebuilt`: installs the repo-pinned prebuilt Reims release (`2026-12-22.6f5b0c8`, verified against its pinned SHA-256), probes the staged `reims-ctl` and `qemu-system-x86_64` binaries before switching links (falling back to a source build on older glibc hosts such as Ubuntu 22.04 / Debian 12), and runs the Linux runtime-library and host setup.
+- `lsm prepare --upgrade`: opts in to the newest upstream prebuilt release (verified against the release's `SHA256SUMS`; stops if no checksum is available).
+- `REIMS_REF=master` or `REIMS_REPO=<url>`: builds a specific commit or fork from source.
+- An existing unmanaged `~/.local/bin/reims-ctl` (such as a wrapper created by Reims's `get.sh`) is never overwritten silently.
 
 ## Remove LSM
 

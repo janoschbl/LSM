@@ -17,6 +17,7 @@ Run these from a second terminal.
 | Command | What it does |
 | --- | --- |
 | `lsm doctor` | Checks the host and the runtime. |
+| `lsm prepare [--prebuilt\|--upgrade]` | Installs LSM's pinned Reims version, or opts in to the pinned prebuilt release (`--prebuilt`) or newest upstream release (`--upgrade`). |
 | `lsm setup --accept-license` | Downloads and installs macOS. See [Set up macOS](setup.md). |
 | `lsm setup --accept-license --vm-dir <dir>` | The same, with macOS in `<dir>`. Only before macOS exists. |
 | `lsm setup --repair` | Redoes only the account, SSH and auto-login step. |
