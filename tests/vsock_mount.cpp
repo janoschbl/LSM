@@ -56,8 +56,15 @@ int main() {
     check(!contains_arg(tcp_argv, "ssh_command="), "LSM_MOUNT_TRANSPORT=tcp disables vsock ssh_command");
     check(contains_arg(tcp_argv, "2222"), "TCP fallback passes SSH port");
 
+    check(is_mounted("/proc") && is_mounted("/proc/"), "is_mounted finds a mount, with and without a trailing slash");
+    check(!is_mounted("/proc/self") && !is_mounted(tmp.string()), "is_mounted is false for plain folders");
+
     ::unsetenv("LSM_MOUNT_TRANSPORT");
     if (fs::exists("/dev/vsock")) {
+        const std::string path = std::getenv("PATH") ? std::getenv("PATH") : "";
+        ::setenv("PATH", tmp.c_str(), 1);
+        check(!contains_arg(sshfs_mount_argv("lsm-test-vm", "/tmp/MacHome", 2222), "ssh_command="), "no python3 on the host: TCP");
+        ::setenv("PATH", path.c_str(), 1);
         const auto vsock_argv = sshfs_mount_argv("lsm-test-vm", "/tmp/MacHome", 2222);
         check(contains_arg(vsock_argv, "ssh_command="), "AF_VSOCK mount uses lsm-vsock-sftp when /dev/vsock exists");
     }

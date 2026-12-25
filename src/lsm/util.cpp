@@ -288,10 +288,46 @@ uint32_t vm_vsock_cid(const std::string& vm) {
     return 0;
 }
 
+// The helper starts through `env python3`; without it the mount has to go over TCP.
+static bool have_python3() {
+    std::stringstream dirs(std::getenv("PATH") ? std::getenv("PATH") : "/usr/bin:/bin");
+    for (std::string d; std::getline(dirs, d, ':');)
+        if (!d.empty() && access((d + "/python3").c_str(), X_OK) == 0) return true;
+    return false;
+}
+
+std::string mount_path(const std::string& path) {
+    std::error_code ec;
+    fs::path p = fs::absolute(path, ec).lexically_normal();
+    if (!p.has_filename()) p = p.parent_path();   // trailing slash
+    const fs::path parent = fs::weakly_canonical(p.parent_path(), ec);
+    return ec ? p.string() : (parent / p.filename()).string();
+}
+
+bool is_mounted(const std::string& path) {
+    const std::string want = mount_path(path);
+    std::istringstream lines(read_file("/proc/self/mountinfo"));
+    for (std::string l; std::getline(lines, l);) {
+        std::istringstream f(l);
+        std::string skip, raw, at;
+        f >> skip >> skip >> skip >> skip >> raw;
+        for (size_t i = 0; i < raw.size(); ++i) {   // space, tab, newline and backslash are \ooo
+            if (raw[i] == '\\' && i + 3 < raw.size()) {
+                at += static_cast<char>(std::stoi(raw.substr(i + 1, 3), nullptr, 8));
+                i += 3;
+            } else {
+                at += raw[i];
+            }
+        }
+        if (at == want) return true;
+    }
+    return false;
+}
+
 std::vector<std::string> sshfs_mount_argv(const std::string& vm, const std::string& target, int ssh_port) {
     const std::string helper = vsock_sftp_helper();
     const bool force_tcp = env("MOUNT_TRANSPORT") == "tcp";
-    if (!force_tcp && !helper.empty() && fs::exists("/dev/vsock") && vm_vsock_cid(vm) > 0) {
+    if (!force_tcp && !helper.empty() && have_python3() && fs::exists("/dev/vsock") && vm_vsock_cid(vm) > 0) {
         return {
             "sshfs",
             "-o", "ssh_command=" + helper,

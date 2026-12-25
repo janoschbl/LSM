@@ -690,13 +690,16 @@ int main(int argc, char** argv) {
         const std::string target = rest.empty() ? (std::string(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") + "/MacHome") : rest[0];
         if (!ensure_running() || !ssh_ready(15000)) return 1;
         std::error_code ec;
-        fs::create_directories(target, ec);
-        if (run({"mountpoint", "-q", target}, nullptr, 3000) == 0) {
-            std::cout << "already mounted at " << target << "\n";
-            return 0;
+        if (is_mounted(target)) {
+            // An sshfs that died leaves a mount that only gives ENOTCONN: replace that one.
+            (void)fs::status(target, ec);
+            if (ec != std::errc::not_connected) {
+                std::cout << "already mounted at " << target << "\n";
+                return 0;
+            }
+            run({"fusermount3", "-uz", mount_path(target)}, nullptr, 3000);
         }
-        // Clean up any stale FUSE mount before remounting.
-        run({"fusermount3", "-u", target}, nullptr, 3000);
+        fs::create_directories(target, ec);
         std::string out;
         int rc = run(sshfs_mount_argv(kVm, target, kSshPort), &out, 15000);
         if (rc == 0) {
@@ -713,8 +716,8 @@ int main(int argc, char** argv) {
             std::cerr << "Usage: lsm unmount [dir]\n";
             return 2;
         }
-        const std::string target = rest.empty() ? (std::string(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") + "/MacHome") : rest[0];
-        if (run({"mountpoint", "-q", target}, nullptr, 3000) != 0) {
+        const std::string target = mount_path(rest.empty() ? (std::string(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") + "/MacHome") : rest[0]);
+        if (!is_mounted(target)) {
             std::cerr << target << " is not mounted\n";
             return 1;
         }
