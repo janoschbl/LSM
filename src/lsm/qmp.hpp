@@ -1,8 +1,10 @@
 #pragma once
 // QMP over QEMU's unix sockets.
+#include <csignal>
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace lsm::lnx {
@@ -11,16 +13,30 @@ namespace lsm::lnx {
 class QmpClient {
 public:
     explicit QmpClient(std::string socket_path) : path_(std::move(socket_path)) {}
-    bool execute(const std::string& json_cmd, std::string& response, uint32_t timeout_ms = 3000) const;
+    bool execute(const std::string& json_cmd, std::string& response, uint32_t timeout_ms = 3000,
+                 std::string* err = nullptr) const;
     bool alive() const;   // query-status answers
     // Screen as RGB (3 bytes per pixel), through a PPM screendump into tmp_ppm.
-    bool screendump(const std::string& tmp_ppm, std::vector<uint8_t>& rgb, int& w, int& h) const;
-    bool click(int abs_x_32k, int abs_y_32k, const std::string& button = "left") const;
-    bool key(const std::string& qcode) const { return combo({qcode}, 30); }
-    bool combo(const std::vector<std::string>& qcodes, uint32_t hold_ms = 30) const;
-    bool key_events(bool down, const std::vector<std::string>& qcodes) const;
+    bool screendump(const std::string& tmp_ppm, std::vector<uint8_t>& rgb, int& w, int& h,
+                    std::string* err = nullptr) const;
+    // Live framebuffer dimensions through a PPM screendump into tmp_ppm (removed on return).
+    bool screen_size(const std::string& tmp_ppm, int& w, int& h, std::string* err = nullptr) const;
+    bool click(int abs_x_32k, int abs_y_32k, const std::string& button = "left",
+               std::string* err = nullptr) const;
+    bool move(int abs_x_32k, int abs_y_32k, std::string* err = nullptr) const;
+    bool double_click(int abs_x_32k, int abs_y_32k, const std::string& button = "left",
+                      std::string* err = nullptr) const;
+    bool drag(int ax1, int ay1, int ax2, int ay2, const std::string& button = "left", int steps = 12,
+              std::string* err = nullptr) const;
+    bool scroll(int abs_x_32k, int abs_y_32k, int delta, std::string* err = nullptr) const;
+    static int px_to_qmp(int px, int screen_px);
+    bool key(const std::string& qcode, std::string* err = nullptr) const { return combo({qcode}, 30, err); }
+    bool combo(const std::vector<std::string>& qcodes, uint32_t hold_ms = 30,
+               std::string* err = nullptr) const;
+    bool key_events(bool down, const std::vector<std::string>& qcodes, std::string* err = nullptr) const;
     // Types printable ASCII (plus \n and \t) as US-layout key presses.
-    bool type_text(const std::string& text, uint32_t hold_ms = 20, uint32_t gap_ms = 45) const;
+    bool type_text(const std::string& text, uint32_t hold_ms = 20, uint32_t gap_ms = 45,
+                   const volatile sig_atomic_t* stop = nullptr, std::string* err = nullptr) const;
 
 private:
     std::string path_;
@@ -50,7 +66,16 @@ private:
 // Queued input ('M' pointer move, 'E' key or button event, each with its JSON after the tag) as
 // the event lists of input-send-event commands, split so one command never holds two events for the same key or button.
 std::vector<std::string> input_commands(const std::vector<std::string>& batch);
+// Whether type_text has a key for c; it skips the characters it has none for.
+bool typeable(char c);
 std::string key_event_cmd(const std::vector<std::pair<std::string, bool>>& events);
+std::string abs_move_cmd(int ax, int ay);
+std::string btn_cmd(const std::string& button, bool down);
+// The pointer positions a drag passes through: the start, then `steps` moves to the end.
+std::vector<std::pair<int, int>> drag_path(int ax1, int ay1, int ax2, int ay2, int steps);
+// s as the inside of a JSON string.
+std::string json_escape(const std::string& s);
+bool read_ppm_size(const std::string& path, int& w, int& h);
 bool read_ppm(const std::string& path, std::vector<uint8_t>& rgb, int& w, int& h);
 
 } // namespace lsm::lnx

@@ -28,6 +28,8 @@ Run these from a second terminal.
 | `lsm integration` | Shows what this distro and desktop support. |
 | `lsm desktop <bundle> [name]` | Adds an app menu entry for a Mac app. `--remove` takes it away. |
 | `lsm shell [command]` | Opens a shell, or runs one command, inside the runtime. |
+| `lsm screenshot <file.png>` | Saves the runtime's screen as a PNG, or as a PPM with a `.ppm` name. See [Drive macOS from a script](#drive-macos-from-a-script). |
+| `lsm move`, `click`, `drag`, `scroll`, `key`, `type` | Send pointer and keyboard input to the runtime. |
 | `lsm status` | Prints the window session as JSON. |
 | `lsm pause` | Closes the window session and pauses macOS in memory. `lsm open` and `lsm run` resume it. Jobs inside macOS stop running while paused. |
 | `lsm stop` | Shuts the runtime down. |
@@ -43,6 +45,28 @@ lsm app com.example.App menu on
 `lsm install` prints one `APP <bundle id>  <name>  <version>  <path>  <icon>` line per installed app on stdout, copies the app's icon to `~/.local/share/lsm/icons/`, updates the app list, and shows the matching `lsm app` command. Run that command to get an app menu entry with the real icon. The LSM app does this for you.
 
 The app has to support x86-64. If a launch fails, try the bundle ID instead of the name.
+
+## Drive macOS from a script
+
+These commands go through QEMU, not through macOS, so they also work without a window session, at the login screen and on system dialogs. The runtime has to be running, and not paused.
+
+```sh
+lsm screenshot shot.png
+lsm click 640 400
+lsm click 640 400 --double
+lsm click 640 400 --button right
+lsm drag 100 100 500 300
+lsm scroll 640 400 -9
+lsm key meta_l v
+lsm type 'Hello, world'
+```
+
+- Positions are pixels of the screenshot, from the top left. When `--screen` is omitted, LSM queries the live framebuffer size from the running runtime. Pass `--screen 2560x1440` as a fast override when you already know the screenshot size.
+- `scroll` takes lines, up is positive. One wheel step is three lines, and one command scrolls at most 300.
+- `key` takes [QEMU key names](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html) and presses them together. `meta_l` is Command, `alt` is Option, `ret` is Return.
+- `type` knows the characters of a US keyboard and expects macOS to use that layout. Put `--` before text that starts with `--`. Don't type passwords this way: other programs on your computer can read the command line.
+- `--json` prints the result as JSON. The exit code is 0 on success, 1 when the runtime didn't take the command, and 2 for a wrong argument.
+- Run one command at a time. QEMU answers one client per socket, so a second command can fail while a long `type` runs.
 
 ## Troubleshooting
 
