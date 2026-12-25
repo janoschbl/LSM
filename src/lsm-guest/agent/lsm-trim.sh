@@ -104,7 +104,7 @@ find ~/Library/Preferences/ByHost -name "com.apple.loginwindow.*.plist" -delete 
 pkill -x Tips 2>/dev/null
 
 # Batch every privileged launchctl, mdutil, defaults, pmset, and nvram call into a single sudo
-# invocation instead of spawning sudo ~260 times (~30 s -> ~11 s on Tahoe).
+# invocation instead of spawning sudo ~392 times (~30.6 s -> ~8.6 s on Tahoe).
 sudo_stats=$(sudo /bin/zsh -s -- "$U" "$VERSION" "$STAMP" \
   "${(j: :)store_user}" "${(j: :)user_jobs}" "${(j: :)system_jobs}" <<'ROOT'
 U="$1"; VERSION="$2"; STAMP="$3"
@@ -168,6 +168,11 @@ mkdir -p /Library/LSM && echo "$VERSION" > "$STAMP" && sync
 printf '%s\t%s\n' "$ok" "${refused[*]}"
 ROOT
 )
+sudo_rc=$?
+if (( sudo_rc != 0 )) || [[ "$sudo_stats" != <->$'\t'* ]]; then
+  echo "trim: v$VERSION failed, will retry on the next start"
+  exit 1
+fi
 ok="${sudo_stats%%$'\t'*}"
 refused_str="${sudo_stats#*$'\t'}"
 
