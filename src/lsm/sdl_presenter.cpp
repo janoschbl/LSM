@@ -1355,9 +1355,9 @@ void SdlPresenter::resize(HostWin& hw, int w, int h) {
 // edits to hyprland.lua. Patterns must match the whole class or title.
 void SdlPresenter::tile_rules() {
     run({"hyprctl", "eval",
-         "hl.window_rule({ match = { class = \"lsm-mac-tiled\" }, tag = \"-default-opacity\", border_size = 0, rounding = 0, opacity = \"1 1\", [\"hyprbars:no_bar\"] = true })\n"
+         "hl.window_rule({ match = { class = \"lsm-mac-tiled\" }, tag = \"-default-opacity\", opacity = \"1 1\" })\n"
          "hl.window_rule({ match = { class = \"lsm-mac-tiled\", initial_title = \"lsm-float-.*\" }, "
-         "float = true, border_size = 0, rounding = 0, [\"hyprbars:no_bar\"] = true })"},
+         "float = true, border_size = 0, rounding = 0 })"},
         nullptr, 5000);
 }
 
