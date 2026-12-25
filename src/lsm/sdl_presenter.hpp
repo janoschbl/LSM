@@ -45,6 +45,7 @@ public:
     void quit();
 
 private:
+    friend struct PresenterTestPeer;
     struct HostWin {
         SDL_Window* win = nullptr;
         SDL_Renderer* ren = nullptr;
@@ -55,6 +56,9 @@ private:
         double density = 1;          // texture pixels per point
         uint8_t chrome_bg[3] = {236, 236, 236};   // title bar colour next to the traffic lights
         int requested_w = 0, requested_h = 0;
+        int correct_w = 0, correct_h = 0;
+        int correct_tries = 0;
+        int64_t correct_ms = 0;
         int frame_w = 0, frame_h = 0;  // guest points represented by the last frame
         int tw = 0, th = 0;          // texture size
         GuestWindow g;
@@ -67,6 +71,12 @@ private:
         int lights_w = 0, lights_h = 0;
         bool lights_hot = false;     // pointer over the traffic lights: show their glyphs
         bool dismissed = false;
+        int64_t dismissed_ms = 0;
+        std::vector<uint8_t> last_px;   // non-normal windows: preserved across inline <-> popup flips
+        std::vector<uint8_t> shm_px;    // wl_shm software path: latest premultiplied BGRA frame
+        struct WlShmSurface;
+        std::shared_ptr<WlShmSurface> shm;
+        bool has_frame() const { return tex != nullptr || !shm_px.empty(); }
         std::string hypr_addr;       // Hyprland's address for it (resizes go through hyprctl)
         bool addr_pending = false;   // being looked up
         double scale = 1;            // pixels per runtime point
@@ -99,7 +109,7 @@ private:
     InlineRect inline_rect(const HostWin& hw) const;
     std::pair<int, int> popup_position(const HostWin& parent, const GuestWindow& popup, double scale) const;
     void flush_resizes();
-    void redraw(HostWin& hw);
+    void redraw(HostWin& hw, const std::vector<PixelRect>* dirty = nullptr);
     void draw_traffic_lights(HostWin& hw, const SDL_FRect& dst);
     void set_lights_hot(uint32_t wid, float x, float y);
     void resize(HostWin& hw, int w, int h);
@@ -153,17 +163,59 @@ private:
     bool tiling_ = false;
     bool inline_modals_ = true;
     bool background_clipboard_ = false;
+    std::string renderer_name_;
+    bool renderer_logged_ = false;
+    bool use_wl_shm_ = false;
+    struct WlShmGlobals;
+    std::unique_ptr<WlShmGlobals> wl_shm_;
+    bool ensure_wl_shm(SDL_Window* win);
+    void redraw_wl_shm(HostWin& hw, const std::vector<PixelRect>* dirty = nullptr);
     std::mutex tile_mu_;
     std::condition_variable tile_cv_;
     bool tile_kick_ = false, tile_stop_ = false;
     std::map<std::string, std::pair<uint32_t, double>> tiled_addrs_;   // Hyprland address -> window, scale
     std::thread tile_t_, events_t_;
     std::atomic<int> events_fd_{-1};
+    struct Life {
+        std::mutex mu;
+        SdlPresenter* self = nullptr;
+    };
+    std::shared_ptr<Life> life_;
 };
 
 // SDL scancode -> QEMU qcode (physical key). Ctrl acts as Command, like on Windows.
 const char* scancode_to_qcode(SDL_Scancode sc, bool korean_layout);
 const char* scancode_to_qcode(SDL_Scancode sc);
 SDL_SystemCursor cursor_shape_to_sdl(const std::string& shape);
+
+// 2D renderer auto-selection: avoids Mesa llvmpipe (150+ MB RSS, 12 idle threads) when no HW DRM GPU exists.
+bool is_software_drm_vendor(const std::string& vendor);
+bool has_hardware_drm_render_node(const std::string& drm_dir = "/sys/class/drm");
+std::string preferred_sdl_renderer(const std::string& env_override, bool has_hw_drm,
+                                   bool always_software_env = false);
+SDL_Renderer* create_best_renderer(SDL_Window* win, const std::string& preferred,
+                                   std::string* chosen_name = nullptr);
+
+// Pure CPU BGRA blitting & Porter-Duff compositing used by the zero-EGL Wayland wl_shm path.
+void blit_bgra_copy(uint8_t* dst, int dst_w, int dst_h, const SDL_FRect& dst_rect,
+                    const uint8_t* src, int src_w, int src_h);
+void composite_bgra_straight(uint8_t* dst, int dst_w, int dst_h, int ox, int oy,
+                             const uint32_t* src, int src_w, int src_h);
+void composite_bgra_premul(uint8_t* dst, int dst_w, int dst_h, const SDL_FRect& dst_rect,
+                           const uint8_t* src, int src_w, int src_h);
+bool rects_intersect(const PixelRect& a, const PixelRect& b);
+std::vector<PixelRect> union_dirty_rects(const std::vector<PixelRect>& a, const std::vector<PixelRect>& b,
+                                         int max_w, int max_h);
+void blit_bgra_rects(uint8_t* dst, int dst_w, int dst_h, const uint8_t* src, int src_w, int src_h,
+                     const std::vector<PixelRect>& rects);
+// The overlays (boxes) that a partial update touches. rects grows to cover each of them, so that
+// they are blended onto restored pixels, never onto their own last result.
+std::vector<size_t> restore_overlays(std::vector<PixelRect>& rects, const std::vector<PixelRect>& boxes,
+                                     int max_w, int max_h);
+bool rect_opaque(const uint8_t* bgra, int w, int h, const PixelRect& r);
+PixelRect compute_opaque_rect(bool is_normal, int win_w, int win_h, int pw, int ph,
+                              const SDL_FRect& dst, const uint8_t* bgra_mem);
+bool guest_size_diverged(int win_w, int win_h, int guest_w, int guest_h, bool is_fullscreen);
+double infer_frame_density(int frame_w, int frame_h, int guest_w, int guest_h, double current_density);
 
 } // namespace lsm::lnx

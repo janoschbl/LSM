@@ -179,6 +179,7 @@ public:
     // Tiling: moves and resizes a runtime window to this frame (runtime points) by dragging its
     // corners, which needs no macOS permission. Thread-safe; the newest frame per window wins.
     void arrange(uint32_t wid, int x, int y, int w, int h);
+    bool resize_floating(uint32_t wid, int w, int h);
     // Tiling: what's where on the host. The crop shows whatever is on top in the runtime, so a
     // tiled window on screen goes above windows from hidden workspaces, and a floating one on
     // screen above the tiled ones (as Hyprland draws them). arrange_float queues the latter.
@@ -205,6 +206,7 @@ public:
     static constexpr uint16_t kVncPort = 5915;
 
 private:
+    friend struct StreamerTestPeer;
     struct Win : GuestWindow {
         int64_t changed_ms = 0;
         int missing = 0;
@@ -333,5 +335,7 @@ GuestReplyAction classify_guest_key_reply(const std::string& reply);
 GuestReplyAction classify_guest_pointer_reply(const std::string& reply);
 bool parse_clipboard_image_header(const std::string& line, size_t& size_out);
 int next_protocol_version(int current, const std::string& reply);
+
+bool resize_rejected_by_app(int req_w, int req_h, int actual_w, int actual_h, int screen_w, int screen_h);
 
 } // namespace lsm::lnx

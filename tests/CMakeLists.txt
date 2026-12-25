@@ -17,6 +17,10 @@ add_test(NAME setup-e2e COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/setup_e2e.sh $<TARGE
 add_executable(lsm-window-scene-test window_scene.cpp)
 target_include_directories(lsm-window-scene-test PRIVATE ${PROJECT_SOURCE_DIR}/src/lsm)
 add_test(NAME window-scene COMMAND lsm-window-scene-test)
+add_executable(lsm-computer-use-test computer_use.cpp)
+target_compile_options(lsm-computer-use-test PRIVATE -Wall -Wextra)
+target_link_libraries(lsm-computer-use-test PRIVATE lsm-computer-use)
+add_test(NAME computer-use COMMAND lsm-computer-use-test)
 
 add_executable(lsm-capture-frame-test capture_frame.cpp)
 target_link_libraries(lsm-capture-frame-test PRIVATE lsm-capture-frame)
@@ -27,6 +31,17 @@ add_executable(lsm-direct-input-clipboard-test direct_input_clipboard.cpp ${PROJ
 target_compile_options(lsm-direct-input-clipboard-test PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 target_link_libraries(lsm-direct-input-clipboard-test PRIVATE lsm-session SDL3::SDL3)
 add_test(NAME direct-input-clipboard COMMAND lsm-direct-input-clipboard-test)
+
+add_executable(lsm-host-invariants-test host_invariants.cpp ${PROJECT_SOURCE_DIR}/src/lsm/sdl_presenter.cpp)
+target_compile_options(lsm-host-invariants-test PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+target_link_libraries(lsm-host-invariants-test PRIVATE lsm-session SDL3::SDL3)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(WAYLAND_CLIENT IMPORTED_TARGET wayland-client)
+if(WAYLAND_CLIENT_FOUND)
+    target_compile_definitions(lsm-host-invariants-test PRIVATE LSM_HAVE_WAYLAND_SHM=1)
+    target_link_libraries(lsm-host-invariants-test PRIVATE PkgConfig::WAYLAND_CLIENT)
+endif()
+add_test(NAME host-invariants COMMAND lsm-host-invariants-test)
 
 # Benchmarks against a running macOS runtime (not run by ctest).
 add_executable(lsm-capture-check bench/capture_check.cpp)

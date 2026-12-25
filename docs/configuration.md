@@ -34,6 +34,7 @@ Set these variables in the terminal where you run `lsm run`.
 | `LSM_KEEP_RESOLUTION=1` | Keeps a running VM at its current resolution. By default, LSM may restart the VM when the resolution has to change. |
 | `LSM_KEYBOARD=de` | Sets the macOS keyboard layout. Otherwise LSM reads `XKBLAYOUT` from `/etc/vconsole.conf`. |
 | `LSM_GUEST_EVENTS=0` | Independent capture: sends all input through QEMU instead of letting LSMCapture post it in macOS. |
+| `LSM_RENDERER=software` | Draws windows on the CPU, through Wayland shared memory where possible. This is the default on hosts without a GPU. An SDL renderer name, such as `opengl` or `vulkan`, forces that one. |
 | `LSM_TILE_DEBUG=1` | Logs every window drag that tiling makes in macOS. |
 | `LSM_SKIP_SPACE_CHECK=1` | Lets setup start when the free-space check fails. |
 | `LSM_ROOT=/path` | Stores LSM's runtime state here instead of under `$XDG_DATA_HOME/lsm`, which is usually `~/.local/share/lsm`. |
