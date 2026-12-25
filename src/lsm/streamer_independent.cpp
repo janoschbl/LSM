@@ -13,6 +13,7 @@
 namespace lsm::lnx {
 namespace {
 constexpr char kDisconnected[] = "\x01";
+constexpr int64_t kResizeRetryMs = 250, kResizeRefusedMs = 2000;
 
 std::string key_event(const std::string& code, bool down) {
     return std::string("{\"type\":\"key\",\"data\":{\"down\":") + (down ? "true" : "false") +
@@ -307,15 +308,26 @@ void Streamer::independent_input() {
         return reply;
     };
 
-    std::unordered_map<uint32_t, int> resize_refusals;
+    // Resizes macOS refused. Right after a connection or an app start it refuses them for a
+    // moment, so ask again before concluding that the app has a fixed size.
+    struct Refused { Input event; int64_t since = 0, retry_at = 0; };
+    std::unordered_map<uint32_t, Refused> refused;
     while (running()) {
         Input event{Input::Release};
         {
             std::unique_lock lock(in_mu_);
-            in_cv_.wait_for(lock, std::chrono::milliseconds(200), [&] { return !target_q_.empty() || !running(); });
+            in_cv_.wait_for(lock, std::chrono::milliseconds(refused.empty() ? 200 : 50),
+                            [&] { return !target_q_.empty() || !running(); });
             if (!running()) break;
+            const auto now = now_ms();
+            const auto due = std::find_if(refused.begin(), refused.end(),
+                                          [&](const auto& entry) { return entry.second.retry_at <= now; });
+            if (!watching()) refused.clear();
+            else if (due != refused.end() && std::none_of(target_q_.begin(), target_q_.end(), [&](const Input& queued) {
+                         return queued.kind == Input::Resize && queued.wid == due->first; }))
+                target_q_.push_front(due->second.event);
             if (target_q_.empty()) {
-                if (!watching()) { lock.unlock(); relay.reset(); resize_refusals.clear(); release(); }
+                if (!watching()) { lock.unlock(); relay.reset(); release(); }
                 continue;
             }
             event = std::move(target_q_.front());
@@ -326,9 +338,8 @@ void Streamer::independent_input() {
         if (event.kind == Input::Release) { release(); continue; }
         if (event.kind == Input::Resize) {
             const std::string reply = request("resize " + id + " " + std::to_string(event.x) + " " + std::to_string(event.y));
-            if (reply == "OK") {
-                resize_refusals.erase(event.wid);
-            } else if (reply == "NO") {
+            const auto entry = refused.find(event.wid);
+            if (reply == "NO") {
                 Win window;
                 int sw = 0, sh = 0;
                 {
@@ -336,15 +347,22 @@ void Streamer::independent_input() {
                     sw = screen_w_;
                     sh = screen_h_;
                 }
-                if (lookup(event.wid, window) && window.normal() &&
-                    resize_rejected_by_app(event.x, event.y, window.w, window.h, sw, sh)) {
-                    if (++resize_refusals[event.wid] >= 2) {
-                        resize_refusals.erase(event.wid);
-                        out_.arranged(event.wid, false);
-                    }
-                } else {
-                    resize_refusals.erase(event.wid);
+                if (!lookup(event.wid, window) || !window.normal() ||
+                    !resize_rejected_by_app(event.x, event.y, window.w, window.h, sw, sh)) {
+                    if (entry != refused.end()) refused.erase(entry);
+                    continue;
                 }
+                const auto now = now_ms();
+                const auto since = entry == refused.end() ? now : entry->second.since;
+                if (now - since >= kResizeRefusedMs) {
+                    refused.erase(entry);
+                    out_.arranged(event.wid, false);
+                } else {
+                    refused[event.wid] = {event, since, now + kResizeRetryMs};
+                }
+            } else if (entry != refused.end()) {
+                // "OK", or no answer: the connection is gone and a new one starts over.
+                refused.erase(entry);
             }
             continue;
         }
