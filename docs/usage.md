@@ -49,7 +49,7 @@ The app has to support x86-64. If a launch fails, try the bundle ID instead of t
 
 ## Drive macOS from a script
 
-These commands go through QEMU, not through macOS, so they also work without a window session, at the login screen and on system dialogs. The runtime has to be running, and not paused.
+These commands go through QEMU, not through macOS, so they also work without a window session, at the login screen and on system dialogs. The runtime has to be running; if it is paused, the command wakes it first.
 
 ```sh
 lsm screenshot shot.png

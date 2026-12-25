@@ -9,7 +9,7 @@
 | `window-mode` | `floating` (default), `tiled` | `tiled` is experimental. Hyprland tiles macOS windows like any other app. See [Tiling](hyprland.md#tile-app-windows-experimental). |
 | `capture-mode` | `desktop-crop` (default), `independent` | Stream each Mac window separately and match its size to Linux. See [Independent capture](hyprland.md#independent-window-capture). |
 | `inline-modals` | `on` (default), `off` | Experimental. In independent capture, attached dialogs such as Save stay inside their app's window. `off` restores separate dialog windows. |
-| `idle-pause` | `0` (default), `60`, `120`, `180`, `300` | Seconds with zero visible Mac windows before `lsm run` pauses the VM in memory to save CPU (`0` disables). Resumes automatically on `lsm open`, `lsm wake`, `lsm shell`, or `lsm install`, and stays suppressed while `lsm shell`, `lsm install`, or an `sshfs` mount to the guest is active. |
+| `idle-pause` | `0` (default), `60`, `120`, `180`, `300` | Seconds with zero visible Mac windows before `lsm run` pauses the VM in memory to save CPU (`0` disables). Resumes automatically on `lsm open`, `lsm wake`, `lsm shell`, `lsm install`, `lsm apps --refresh`, and direct input/screenshot commands, and stays suppressed while `lsm shell`, `lsm install`, `lsm apps --refresh`, or an `sshfs` mount to the guest is active. |
 | `start-at-login` | `no` (default), `yes` | Starts macOS when you log in, so Mac apps open in seconds. Writes `~/.config/autostart/lsm.desktop`, or an `exec-once` hook on Hyprland without uwsm. |
 
 The LSM app and `lsm app` also keep these in the same file. Change them through the app or `lsm app`, which also update the files that depend on them:

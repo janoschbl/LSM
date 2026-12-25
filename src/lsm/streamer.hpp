@@ -113,7 +113,7 @@ public:
     // Hold the VM awake while headless operations (lsm shell, lsm install) run.
     void add_awake_hold();
     void release_awake_hold();
-    int awake_holds() const { return awake_holds_.load(); }
+    int awake_holds() const;
 
     // Input from a host window, in its own pixel coordinates.
     void mouse_move(uint32_t wid, double lx, double ly);

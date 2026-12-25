@@ -34,6 +34,35 @@ bool refresh_catalog(std::vector<MacApp>& apps, std::string& err);
 // The runtime.
 bool runtime_set_up();       // created and set up by `lsm setup`
 bool runtime_running();      // QEMU is up
+// Matches QEMU's query-status reply strictly for "status": "paused" (not internal-error, etc.).
+bool qmp_status_is_paused(const std::string& reply);
+// True when the running session reports paused or QEMU query-status reports "status": "paused".
+bool runtime_paused(const std::string& vm = {});
+// Wakes a paused VM via the running session ("wake") or QMP "cont". Returns true if already awake or resumed.
+bool wake_runtime(const std::string& vm = {}, std::string* err = nullptr);
+
+// Directory holding flock-backed awake-hold lock files ($XDG_RUNTIME_DIR/lsm/awake-holds).
+std::string awake_holds_dir();
+// Counts active flock-held awake locks (reaping any stale unlocked files from dead processes).
+int count_awake_holds();
+
+// RAII lock-file hold that suppresses idle auto-pause across session starts and restarts.
+// Automatically released by the kernel if the holding process terminates abnormally.
+class AwakeHold {
+public:
+    AwakeHold();
+    ~AwakeHold();
+    AwakeHold(const AwakeHold&) = delete;
+    AwakeHold& operator=(const AwakeHold&) = delete;
+    AwakeHold(AwakeHold&& other) noexcept;
+    AwakeHold& operator=(AwakeHold&& other) noexcept;
+    bool active() const { return fd_ >= 0; }
+private:
+    void release();
+    int fd_ = -1;
+    std::string path_;
+};
+
 // The `lsm run` session's control socket: one request line, one reply line. False when no
 // session is running (or it didn't answer in time: "open" waits up to a minute for macOS).
 std::string session_socket();

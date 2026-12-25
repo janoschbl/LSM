@@ -260,6 +260,10 @@ void Streamer::release_awake_hold() {
     idle_since_ms_.store(0);
 }
 
+int Streamer::awake_holds() const {
+    return awake_holds_.load() + count_awake_holds();
+}
+
 void Streamer::idle_loop() {
     while (running_.load()) {
         {
@@ -268,8 +272,9 @@ void Streamer::idle_loop() {
             if (!running_.load()) break;
         }
         const int secs = idle_pause_secs_.load();
+        const int holds = awake_holds();
         if (secs <= 0 || vm_paused_.load() || !watching_.load() || opening_apps_.load() ||
-            window_count() > 0 || awake_holds_.load() > 0 || has_active_guest_mount()) {
+            window_count() > 0 || holds > 0 || has_active_guest_mount()) {
             idle_since_ms_.store(0);
             continue;
         }
@@ -281,14 +286,14 @@ void Streamer::idle_loop() {
         }
         const uint64_t gen = wake_gen_.load();
         if (!should_idle_pause(secs, vm_paused_.load(), watching_.load(), opening_apps_.load(),
-                               window_count(), now, since, awake_holds_.load(), has_active_guest_mount()))
+                               window_count(), now, since, holds, has_active_guest_mount()))
             continue;
 
         bool paused_ok = false;
         {
             std::unique_lock<std::mutex> lk(pause_mu_);
             if (!running_.load() || vm_paused_.load() || !watching_.load() || opening_apps_.load() ||
-                window_count() > 0 || awake_holds_.load() > 0 || wake_gen_.load() != gen ||
+                window_count() > 0 || awake_holds() > 0 || wake_gen_.load() != gen ||
                 has_active_guest_mount()) {
                 idle_since_ms_.store(0);
                 continue;
@@ -537,7 +542,7 @@ std::string Streamer::debug_json() const {
       << ",\"vnc\":" << (vnc_live_.load() ? "true" : "false") << ",\"protocol\":" << protocol_.load()
       << ",\"paused\":" << (vm_paused_.load() ? "true" : "false")
       << ",\"idle_pause_secs\":" << idle_pause_secs_.load()
-      << ",\"awake_holds\":" << awake_holds_.load()
+      << ",\"awake_holds\":" << awake_holds()
       << ",\"focus\":" << focus_.load() << ",\"input_asked\":" << asked_.load() << ",\"input_direct\":" << direct_.load()
       << ",\"windows\":[";
     bool first = true;

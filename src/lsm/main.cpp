@@ -22,6 +22,7 @@
 #include "util.hpp"
 
 #include <poll.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
@@ -106,64 +107,6 @@ int configured_idle_pause_secs() {
     }
 }
 
-// Holds an open "hold" connection on the running `lsm run` session socket so idle auto-pause
-// stays suppressed while headless commands (lsm shell, lsm install) are active.
-class SessionHold {
-public:
-    SessionHold() {
-        const std::string p = session_socket();
-        if (p.size() >= sizeof(sockaddr_un::sun_path)) return;
-        int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (s < 0) return;
-        timeval tv{2, 0};
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        sockaddr_un a{};
-        a.sun_family = AF_UNIX;
-        std::strncpy(a.sun_path, p.c_str(), sizeof(a.sun_path) - 1);
-        if (connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
-            close(s);
-            return;
-        }
-        const char msg[] = "hold\n";
-        if (write(s, msg, sizeof(msg) - 1) != static_cast<ssize_t>(sizeof(msg) - 1)) {
-            close(s);
-            return;
-        }
-        char buf[64];
-        ssize_t n = read(s, buf, sizeof(buf) - 1);
-        if (n <= 0) {
-            close(s);
-            return;
-        }
-        buf[n] = '\0';
-        if (std::strncmp(buf, "ok", 2) != 0) {
-            close(s);
-            return;
-        }
-        fd_ = s;
-    }
-    ~SessionHold() { if (fd_ >= 0) close(fd_); }
-    SessionHold(const SessionHold&) = delete;
-    SessionHold& operator=(const SessionHold&) = delete;
-    bool active() const { return fd_ >= 0; }
-private:
-    int fd_ = -1;
-};
-
-bool vm_is_paused() {
-    std::string reply;
-    if (session_request("status", reply, 1000) && reply.find("\"paused\":true") != std::string::npos)
-        return true;
-    reply.clear();
-    if (QmpClient(vm_dir(kVm) + "/qmp.sock").execute(R"({"execute":"query-status"})", reply, 1000)) {
-        if (reply.find("\"paused\"") != std::string::npos || reply.find("\"running\": false") != std::string::npos ||
-            reply.find("\"running\":false") != std::string::npos)
-            return true;
-    }
-    return false;
-}
-
 void apply_profile() {
     const std::string d = vm_dir(kVm);
     if (std::string want = wanted_resolution(host_area()); !want.empty() && want != current_resolution()) {
@@ -212,9 +155,7 @@ bool ensure_running() {
         }
         if (!started) { std::cerr << out << "\nThe macOS runtime didn't start.\n"; return false; }
     } else {
-        std::string r;
-        if (!session_request("wake", r, 2000))
-            QmpClient(vm_dir(kVm) + "/qmp.sock").execute("{\"execute\":\"cont\"}", r);   // paused: resume
+        wake_runtime(kVm);
     }
     return true;
 }
@@ -267,7 +208,7 @@ void serve(Streamer& st, SdlPresenter& view, int lsock) {
                 (void)w;
                 while (st.running()) {
                     pollfd pfd{c, POLLIN, 0};
-                    int pr = poll(&pfd, 1, 200);
+                    int pr = poll(&pfd, 1, 50);
                     if (pr > 0) {
                         char tmp[64];
                         if (read(c, tmp, sizeof(tmp)) <= 0) break;
@@ -407,10 +348,13 @@ int cmd_run(const std::vector<std::string>& apps, CaptureMode mode = configured_
     }
     log_line("lsm", "waiting for macOS (first start can take a minute); Ctrl+C to quit (the runtime keeps running)");
     view.loop();
-    if (ls >= 0) { shutdown(ls, SHUT_RDWR); close(ls); }
-    if (srv.joinable()) srv.join();
-    unlink(session_socket().c_str());
+    if (ls >= 0) {
+        unlink(session_socket().c_str());
+        shutdown(ls, SHUT_RDWR);
+        close(ls);
+    }
     st.stop();
+    if (srv.joinable()) srv.join();
     if (launch.joinable()) launch.join();
     return 0;
 }
@@ -443,7 +387,7 @@ int cmd_doctor() {
     bool up = vm_running();
     line(up, "runtime running", "lsm run");
     if (up) {
-        if (vm_is_paused())
+        if (runtime_paused(kVm))
             line(true, "macOS paused in memory (run lsm wake or lsm open to resume)");
         else
             line(ssh_ready(), "macOS reachable over SSH", "wait for it to boot, or: lsm setup --repair");
@@ -456,8 +400,8 @@ int cmd_doctor() {
 
 int cmd_install(const std::string& file) {
     if (!fs::exists(file)) { std::cerr << file << ": not found\n"; return 1; }
+    AwakeHold hold;
     if (!ensure_running()) return 1;
-    SessionHold hold;
     for (int i = 0; i < 120 && !ssh_ready(5000); ++i) sleep_ms(2000);
     auto ex = [](const std::string& c, std::string* out = nullptr, int64_t to = 60000) {
         auto a = ssh_argv(kSshPort);
@@ -842,11 +786,8 @@ int main(int argc, char** argv) {
     if (cmd == "integration") return cmd_integration();
     if (cmd == "status") { std::string r; if (!request("status", r)) { std::cout << "no session\n"; return 1; } std::cout << r << "\n"; return 0; }
     if (cmd == "shell") {
-        SessionHold hold;
-        if (!hold.active() && vm_running()) {
-            std::string wr;
-            QmpClient(vm_dir(kVm) + "/qmp.sock").execute(R"({"execute":"cont"})", wr);
-        }
+        AwakeHold hold;
+        if (vm_running()) wake_runtime(kVm);
         auto a = ssh_argv(kSshPort);
         a.insert(a.begin() + 1, "-t");
         std::string c;
@@ -855,10 +796,13 @@ int main(int argc, char** argv) {
         std::vector<char*> av;
         for (auto& s : a) av.push_back(s.data());
         av.push_back(nullptr);
-        // Keep the parent alive while ssh runs so SessionHold stays open until the command finishes.
+        // Keep the parent alive while ssh runs so AwakeHold stays active until the command finishes.
+        const pid_t parent_pid = getpid();
         pid_t pid = fork();
         if (pid < 0) { perror("fork"); return 1; }
         if (pid == 0) {
+            prctl(PR_SET_PDEATHSIG, SIGTERM);
+            if (getppid() != parent_pid) _exit(128 + SIGTERM);
             execvp(av[0], av.data());
             perror("ssh");
             _exit(127);
@@ -867,7 +811,8 @@ int main(int argc, char** argv) {
         int status = 0;
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
         std::signal(SIGINT, prev_int);
-        return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+        if (WIFEXITED(status)) return WEXITSTATUS(status);
+        return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
     }
     if (cmd == "config") return cmd_config(rest);
     if (cmd == "disconnect") { std::string r; request("quit", r); return 0; }
