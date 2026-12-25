@@ -32,6 +32,7 @@ Set these variables in the terminal where you run `lsm run`.
 | `LSM_RESOLUTION=1920x1080` | Sets the VM's resolution directly. |
 | `LSM_KEEP_RESOLUTION=1` | Keeps a running VM at its current resolution. By default, LSM may restart the VM when the resolution has to change. |
 | `LSM_KEYBOARD=de` | Sets the macOS keyboard layout. Otherwise LSM reads `XKBLAYOUT` from `/etc/vconsole.conf`. |
+| `LSM_RENDERER=software` | Draws windows on the CPU, through Wayland shared memory where possible. This is the default on hosts without a GPU. An SDL renderer name, such as `opengl` or `vulkan`, forces that one. |
 | `LSM_TILE_DEBUG=1` | Logs every window drag that tiling makes in macOS. |
 | `LSM_SKIP_SPACE_CHECK=1` | Lets setup start when the free-space check fails. |
 | `LSM_MOUNT_TRANSPORT=tcp` | Forces `lsm mount` to use plain SSH/TCP instead of the `AF_VSOCK` direct SFTP transport. |

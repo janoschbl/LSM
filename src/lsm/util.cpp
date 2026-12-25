@@ -4,11 +4,15 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -148,6 +152,52 @@ std::string reims_ctl_bin() {
     std::string c = home() + "/.cargo/bin/reims-ctl";
     if (fs::exists(c)) return c;
     return "reims-ctl";
+}
+
+namespace {
+bool hypr_socket_live(const std::string& path) {
+    if (path.size() >= sizeof(sockaddr_un{}.sun_path)) return false;
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return false;
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    std::memcpy(a.sun_path, path.c_str(), path.size() + 1);
+    const int rc = ::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+    const bool ok = rc == 0 || errno == EAGAIN;   // EAGAIN: alive, its accept queue is full
+    ::close(fd);
+    return ok;
+}
+} // namespace
+
+std::string hyprland_signature() {
+    const char* rt = std::getenv("XDG_RUNTIME_DIR");
+    if (!rt || !*rt) return {};
+    const std::string base = std::string(rt) + "/hypr";
+    if (const char* sig = std::getenv("HYPRLAND_INSTANCE_SIGNATURE"); sig && *sig) {
+        if (hypr_socket_live(base + "/" + sig + "/.socket2.sock")) return sig;
+    }
+    // Another desktop's session can have a nested Hyprland running: that one isn't ours.
+    if (const char* desktop = std::getenv("XDG_CURRENT_DESKTOP"); desktop && *desktop) {
+        std::string d = desktop;
+        for (char& c : d) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (d.find("hyprland") == std::string::npos) return {};
+    }
+    std::error_code ec;
+    if (!fs::is_directory(base, ec)) return {};
+    std::string best;
+    fs::file_time_type best_time{};
+    for (const auto& entry : fs::directory_iterator(base, ec)) {
+        if (!entry.is_directory(ec)) continue;
+        const fs::path sock = entry.path() / ".socket2.sock";
+        if (!fs::exists(sock, ec) || !hypr_socket_live(sock.string())) continue;
+        const auto mtime = fs::last_write_time(sock, ec);
+        if (best.empty() || (!ec && mtime > best_time)) {
+            best = entry.path().filename().string();
+            best_time = mtime;
+        }
+    }
+    if (!best.empty()) ::setenv("HYPRLAND_INSTANCE_SIGNATURE", best.c_str(), 1);
+    return best;
 }
 
 namespace {
@@ -541,7 +591,7 @@ void log_line(const std::string& tag, const std::string& msg) {
 
 HostArea host_area() {
     HostArea a;
-    if (!std::getenv("HYPRLAND_INSTANCE_SIGNATURE")) return a;
+    if (hyprland_signature().empty()) return a;
     std::string out;
     if (run({"hyprctl", "monitors", "-j"}, &out, 5000) != 0) return a;
     // One top-level object per monitor (nested ones, like activeWorkspace, end in "},\n").
