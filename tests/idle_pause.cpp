@@ -7,6 +7,7 @@
 
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -276,7 +277,9 @@ void test_streamer_pause_and_serialization(const std::string& qmp_sock) {
         while (!st.vm_paused() && now_ms() < deadline) sleep_ms(50);
         check(st.vm_paused(), "Streamer pauses after pre-existing AwakeHold is released");
         {
-            std::lock_guard<std::mutex> lk(qemu.mu);
+            // vm_paused() turns true just before the QMP stop is sent.
+            std::unique_lock<std::mutex> lk(qemu.mu);
+            qemu.cv.wait_for(lk, std::chrono::seconds(3), [&] { return qemu.status == "paused"; });
             check(qemu.stop_count == 1 && qemu.status == "paused", "FakeQemu transitioned to paused");
         }
 
@@ -356,7 +359,12 @@ void test_lsm_binary(const std::string& lsm_bin, const fs::path& tmp, const std:
 
     // 1. lsm run must exit promptly on quit even while a "hold" socket client stays connected,
     //    and unlink lsm.sock before stopping so a new session never loses its socket.
+    //    It also resumes a VM that QEMU stopped itself (io-error after a full disk).
     {
+        {
+            std::lock_guard<std::mutex> lk(qemu.mu);
+            qemu.status = "io-error";
+        }
         pid_t run_pid = fork();
         check(run_pid >= 0, "fork lsm run");
         if (run_pid == 0) {
@@ -383,6 +391,10 @@ void test_lsm_binary(const std::string& lsm_bin, const fs::path& tmp, const std:
             sleep_ms(50);
         }
         check(!status.empty(), "lsm run control socket came up");
+        {
+            std::lock_guard<std::mutex> lk(qemu.mu);
+            check(qemu.status == "running", "lsm run resumes a VM stopped with io-error");
+        }
 
         // Open a "hold" socket connection and keep it open across quit.
         int hold_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -435,6 +447,8 @@ void test_lsm_binary(const std::string& lsm_bin, const fs::path& tmp, const std:
                          "echo $$ > \"" + pid_file.string() + "\"\n"
                          "exec sleep 30\n");
 
+        // Orphans come to this process, so it can reap ssh: PID 1 in a container may leave it a zombie.
+        check(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0, "become a subreaper");
         pid_t shell_pid = fork();
         check(shell_pid >= 0, "fork lsm shell");
         if (shell_pid == 0) {
@@ -473,11 +487,12 @@ void test_lsm_binary(const std::string& lsm_bin, const fs::path& tmp, const std:
         bool ssh_dead = false;
         const int64_t ssh_deadline = now_ms() + 1500;
         while (now_ms() < ssh_deadline) {
-            if (kill(ssh_pid, 0) != 0 && errno == ESRCH) { ssh_dead = true; break; }
+            if (waitpid(ssh_pid, &wstatus, WNOHANG) == ssh_pid) { ssh_dead = true; break; }
             sleep_ms(25);
         }
         if (!ssh_dead) kill(ssh_pid, SIGKILL);
-        check(ssh_dead, "SIGTERM to lsm shell terminated child ssh");
+        check(ssh_dead && WIFSIGNALED(wstatus) && WTERMSIG(wstatus) == SIGTERM,
+              "SIGTERM to lsm shell terminated child ssh");
         check(count_awake_holds() == 0, "AwakeHold released after lsm shell SIGTERM");
     }
 

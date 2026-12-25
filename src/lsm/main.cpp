@@ -156,6 +156,9 @@ bool ensure_running() {
         if (!started) { std::cerr << out << "\nThe macOS runtime didn't start.\n"; return false; }
     } else {
         wake_runtime(kVm);
+        // QEMU also stops the VM itself, for example as io-error when the disk is full: resume that too.
+        std::string r;
+        QmpClient(vm_dir(kVm) + "/qmp.sock").execute(R"({"execute":"cont"})", r);
     }
     return true;
 }
