@@ -299,12 +299,14 @@ void SdlPresenter::wl_clipboard_watcher() {
                 if (!is_png && !line.starts_with("T:")) continue;
                 ever_received = true;
                 std::string payload = b64_decode(line.substr(2));
+                // Not connected: it isn't sent, so don't count it as synced.
+                const bool connected = streamer_ && streamer_->watching();
                 if (is_png) {
                     if (payload.empty() || payload.size() > 16u * 1024u * 1024u) continue;
                     bool changed = false;
                     {
                         std::lock_guard<std::mutex> lk(clip_mu_);
-                        changed = clip_sync_.accept_from_host(ClipEntry::Kind::Png, payload, now_ms(), true);
+                        changed = clip_sync_.accept_from_host(ClipEntry::Kind::Png, payload, now_ms(), true, connected);
                     }
                     if (changed && streamer_) streamer_->set_guest_clipboard_png(payload);
                 } else {
@@ -312,7 +314,7 @@ void SdlPresenter::wl_clipboard_watcher() {
                     bool changed = false;
                     {
                         std::lock_guard<std::mutex> lk(clip_mu_);
-                        changed = clip_sync_.accept_from_host(ClipEntry::Kind::Text, payload, now_ms(), true);
+                        changed = clip_sync_.accept_from_host(ClipEntry::Kind::Text, payload, now_ms(), true, connected);
                     }
                     if (changed && streamer_) streamer_->set_guest_clipboard(payload);
                 }
