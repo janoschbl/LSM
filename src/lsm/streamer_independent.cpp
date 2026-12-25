@@ -307,6 +307,7 @@ void Streamer::independent_input() {
         return reply;
     };
 
+    std::unordered_map<uint32_t, int> resize_refusals;
     while (running()) {
         Input event{Input::Release};
         {
@@ -314,7 +315,7 @@ void Streamer::independent_input() {
             in_cv_.wait_for(lock, std::chrono::milliseconds(200), [&] { return !target_q_.empty() || !running(); });
             if (!running()) break;
             if (target_q_.empty()) {
-                if (!watching()) { lock.unlock(); relay.reset(); release(); }
+                if (!watching()) { lock.unlock(); relay.reset(); resize_refusals.clear(); release(); }
                 continue;
             }
             event = std::move(target_q_.front());
@@ -325,7 +326,9 @@ void Streamer::independent_input() {
         if (event.kind == Input::Release) { release(); continue; }
         if (event.kind == Input::Resize) {
             const std::string reply = request("resize " + id + " " + std::to_string(event.x) + " " + std::to_string(event.y));
-            if (reply == "NO") {
+            if (reply == "OK") {
+                resize_refusals.erase(event.wid);
+            } else if (reply == "NO") {
                 Win window;
                 int sw = 0, sh = 0;
                 {
@@ -335,7 +338,12 @@ void Streamer::independent_input() {
                 }
                 if (lookup(event.wid, window) && window.normal() &&
                     resize_rejected_by_app(event.x, event.y, window.w, window.h, sw, sh)) {
-                    out_.arranged(event.wid, false);
+                    if (++resize_refusals[event.wid] >= 2) {
+                        resize_refusals.erase(event.wid);
+                        out_.arranged(event.wid, false);
+                    }
+                } else {
+                    resize_refusals.erase(event.wid);
                 }
             }
             continue;

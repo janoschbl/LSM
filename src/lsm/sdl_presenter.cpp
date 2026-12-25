@@ -925,7 +925,7 @@ void SdlPresenter::do_upsert(const GuestWindow& g, double scale) {
             const bool is_fs = (SDL_GetWindowFlags(hw.win) & SDL_WINDOW_FULLSCREEN) != 0;
             if (SDL_GetWindowSize(hw.win, &cw, &ch) && cw > 0 && ch > 0 &&
                 guest_size_diverged(cw, ch, g.w, g.h, is_fs)) {
-                const bool should_track = hw.tiled || is_fs || (hw.requested_w == cw && hw.requested_h == ch);
+                const bool should_track = hw.tiled || is_fs;
                 if (should_track && !hw.resized_ms && !hw.resize_at) {
                     if (cw != hw.correct_w || ch != hw.correct_h) {
                         hw.correct_w = cw;
