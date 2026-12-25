@@ -86,7 +86,7 @@ void Streamer::independent_watch() {
                                                       "independent window capture connected (older LSMCapture: run lsm capture-setup)") +
                            (video.over_vsock() ? " over vsock" : " over SSH"));
             after_connect();
-            while (running() && video.line(line, running_, 5000, 2'000'000)) {
+            while (running() && video.line(line, running_, 10000, 2'000'000)) {
                 if (line == "K") continue;
                 if (line.starts_with("S ")) {
                     int w = 0, h = 0;
@@ -226,9 +226,21 @@ bool Streamer::keyboard_target(uint32_t wid) const {
     uint32_t current = wid;
     for (int depth = 0; depth < 16; ++depth) {
         auto node = wins_.find(current);
-        if (node == wins_.end() || !node->second.parent) return false;
+        if (node == wins_.end() || !node->second.parent) break;
         if (node->second.parent == focus) return true;
         current = node->second.parent;
+    }
+    if (g.kind == WindowKind::Menu) {
+        auto fit = wins_.find(focus);
+        if (fit != wins_.end() && fit->second.kind == WindowKind::Menu) {
+            uint32_t cur = focus;
+            for (int depth = 0; depth < 16; ++depth) {
+                auto node = wins_.find(cur);
+                if (node == wins_.end() || !node->second.parent) break;
+                if (node->second.parent == wid) return true;
+                cur = node->second.parent;
+            }
+        }
     }
     return false;
 }
@@ -245,8 +257,12 @@ bool Streamer::direct_point(uint32_t wid, int x, int y, int& gx, int& gy) const 
     gx = g.x + x;
     gy = g.y + y;
     if (gx < 0 || gy < 0 || gx >= screen_w_ || gy >= screen_h_) return false;
-    for (const auto& [id, o] : wins_)
-        if (id != wid && o.z > g.z && gx >= o.x && gx < o.x + o.w && gy >= o.y && gy < o.y + o.h) return false;
+    for (const auto& [id, o] : wins_) {
+        if (id == wid || o.z <= g.z) continue;
+        if (o.kind == WindowKind::Overlay || o.kind == WindowKind::Tooltip || o.embedded) continue;
+        if (o.parent == wid && o.kind == WindowKind::Suggestion) continue;
+        if (gx >= o.x && gx < o.x + o.w && gy >= o.y && gy < o.y + o.h) return false;
+    }
     return true;
 }
 
@@ -274,22 +290,35 @@ void Streamer::independent_input() {
     std::unique_ptr<CaptureConnection> relay;
     std::set<std::string> keys;
     std::set<int> buttons;
+    int64_t last_guest_req_ms = 0;
 
-    auto send = [&](const std::string& events) {
-        std::string reply;
-        return qmp.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[" + events + "]}}", reply, 1000)
-               && reply.find("\"return\"") != std::string::npos;
-    };
-    auto release = [&] {
-        std::string events;
-        auto add = [&](const std::string& e) { if (!events.empty()) events += ','; events += e; };
-        for (const auto& code : keys) add(key_event(code, false));
-        for (int button : buttons) add(button_event(kButtons[button], false));
-        if (events.empty() || send(events)) {
-            keys.clear();
-            buttons.clear();
+    // Input LSM sends without asking the guest still has to wake LSMCapture from its idle frame
+    // rate. That goes over a connection of its own: a slow or reconnecting helper must never hold
+    // up the keys and pointer moves behind it.
+    std::mutex wake_mu;
+    std::condition_variable wake_cv;
+    bool wake_wanted = false, wake_stop = false;
+    std::thread waker([&] {
+        std::unique_ptr<CaptureConnection> link;
+        std::unique_lock lock(wake_mu);
+        for (;;) {
+            wake_cv.wait(lock, [&] { return wake_wanted || wake_stop; });
+            if (wake_stop) return;
+            wake_wanted = false;
+            lock.unlock();
+            std::string reply;
+            if (!watching()) link.reset();
+            else {
+                if (!link) {
+                    link = std::make_unique<CaptureConnection>();
+                    if (!link->connect(ssh_port_, false, 1, running_, reply) || reply != "H 1") link.reset();
+                }
+                if (link && (!link->send("wake 0") || !link->line(reply, running_, 750, 128))) link.reset();
+            }
+            lock.lock();
         }
-    };
+    });
+
     auto request = [&](const std::string& command) {
         ++asked_;
         std::string reply;
@@ -305,7 +334,37 @@ void Streamer::independent_input() {
             relay.reset();
             return std::string();
         }
+        const int64_t now = now_ms();
+        last_guest_req_ms = now;
+        last_input_ms_.store(now);
         return reply;
+    };
+    auto maybe_wake = [&] {
+        const int64_t now = now_ms();
+        if (!watching() || now - last_guest_req_ms < 2000) return;
+        last_guest_req_ms = now;
+        {
+            std::lock_guard lock(wake_mu);
+            wake_wanted = true;
+        }
+        wake_cv.notify_one();
+    };
+    auto send = [&](const std::string& events) {
+        std::string reply;
+        const bool ok = qmp.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[" + events + "]}}", reply, 1000)
+                        && reply.find("\"return\"") != std::string::npos;
+        if (ok) maybe_wake();
+        return ok;
+    };
+    auto release = [&] {
+        std::string events;
+        auto add = [&](const std::string& e) { if (!events.empty()) events += ','; events += e; };
+        for (const auto& code : keys) add(key_event(code, false));
+        for (int button : buttons) add(button_event(kButtons[button], false));
+        if (events.empty() || send(events)) {
+            keys.clear();
+            buttons.clear();
+        }
     };
 
     // Resizes macOS refused. Right after a connection or an app start it refuses them for a
@@ -437,6 +496,12 @@ void Streamer::independent_input() {
         }
     }
     release();
+    {
+        std::lock_guard lock(wake_mu);
+        wake_stop = true;
+    }
+    wake_cv.notify_one();
+    waker.join();
 }
 
 } // namespace lsm::lnx
