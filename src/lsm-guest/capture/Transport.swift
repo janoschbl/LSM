@@ -232,6 +232,7 @@ final class VideoMailbox: @unchecked Sendable {
     private var order: [UInt32] = []
     private var sent: [UInt32: Data] = [:]       // the pixels the host has, per window
     private var lastFull: [UInt32: Date] = [:]
+    private var streamFrames: [UInt32: Int] = [:]
     private var peerRef: Connection?
     private var lastActivity = ContinuousClock.now
 
@@ -257,22 +258,35 @@ final class VideoMailbox: @unchecked Sendable {
         frames = frames.filter { id, entry in next[id] == entry.token }
         order.removeAll { frames[$0] == nil }
         // A new stream for a window starts with a full frame.
-        for (id, token) in next where allowed[id] != token { sent[id] = nil }
+        for (id, token) in next where allowed[id] != token {
+            sent[id] = nil
+            streamFrames[id] = nil
+        }
         sent = sent.filter { next[$0.key] != nil }
         lastFull = lastFull.filter { next[$0.key] != nil }
+        streamFrames = streamFrames.filter { next[$0.key] != nil }
         allowed = next
         condition.signal()
         condition.unlock()
     }
 
-    func push(_ capture: Capture, id: UInt32, token: UUID) {
+    @discardableResult
+    func push(_ capture: Capture, id: UInt32, token: UUID,
+              isSeed: Bool = false, expectedStreamFrames: Int? = nil) -> Bool {
         condition.lock()
-        if !ended, allowed[id] == token {
-            if frames[id] == nil { order.append(id) }
-            frames[id] = (capture, token)
-            condition.signal()
+        defer { condition.unlock() }
+        guard !ended, allowed[id] == token else { return false }
+        if isSeed {
+            if let expected = expectedStreamFrames, (streamFrames[id] ?? 0) > expected {
+                return false
+            }
+        } else {
+            streamFrames[id, default: 0] += 1
         }
-        condition.unlock()
+        if frames[id] == nil { order.append(id) }
+        frames[id] = (capture, token)
+        condition.signal()
+        return true
     }
 
     func copy(_ line: String) {
@@ -316,7 +330,7 @@ final class VideoMailbox: @unchecked Sendable {
         return idle > .seconds(4)
     }
 
-    func finish() {
+    func finish(drainNotice: Bool = false) {
         let callback: (@Sendable () -> Void)?
         let activePeer: Connection?
         condition.lock()
@@ -326,12 +340,18 @@ final class VideoMailbox: @unchecked Sendable {
         order.removeAll()
         sent.removeAll()
         lastFull.removeAll()
+        streamFrames.removeAll()
         allowed.removeAll()
         scene = nil
         clipboard = nil
-        notice = nil
-        activePeer = peerRef
-        peerRef = nil
+        let keepNotice = drainNotice && notice != nil && peerRef != nil
+        if !keepNotice {
+            notice = nil
+            activePeer = peerRef
+            peerRef = nil
+        } else {
+            activePeer = nil
+        }
         callback = wasEnded ? nil : onFinish
         condition.broadcast()
         condition.unlock()

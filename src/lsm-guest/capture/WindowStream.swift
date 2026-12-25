@@ -33,18 +33,6 @@ final class WindowOutput: NSObject, SCStreamOutput, SCStreamDelegate, Sendable {
         self.failure = failure
     }
 
-    func rebind(id: CGWindowID, token: UUID, mailbox: VideoMailbox,
-                onFirstFrame: (@Sendable () -> Void)? = nil) {
-        state.withLock { s in
-            s.id = id
-            s.token = token
-            s.mailbox = mailbox
-            s.active = true
-            s.streamFrames = 0
-            s.onFirstFrame = onFirstFrame
-        }
-    }
-
     func park() {
         state.withLock { s in
             s.active = false

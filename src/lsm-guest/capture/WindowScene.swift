@@ -82,11 +82,6 @@ private struct AXWindow {
     var auxiliary: Bool { !panel && !modal && role != "AXSheet" && !closable }
 }
 
-private struct ButtonCacheEntry {
-    let size: CGSize
-    let buttons: [(rect: CGRect, enabled: Bool)]
-}
-
 private struct MenuKey: Hashable {
     let pid: pid_t
     let layer: Int
@@ -106,7 +101,7 @@ final class WindowScene {
         AXUIElementSetMessagingTimeout(element, 0.12)
         return element
     }()
-    private var appPolicyCache: [pid_t: NSApplication.ActivationPolicy] = [:]
+    private var runningAppCache: [pid_t: NSRunningApplication] = [:]
     private var childrenScannedFor: [pid_t: Set<CGWindowID>] = [:]
     private var axByID: [CGWindowID: AXWindow] = [:]
     private var inWindow: [CGWindowID: CGWindowID] = [:]
@@ -114,13 +109,13 @@ final class WindowScene {
     private var lastFocused: [pid_t: CGWindowID] = [:]
     private var lastMain: [pid_t: CGWindowID] = [:]
     private var everReportedWindows = Set<pid_t>()
-    private var buttonCache: [CGWindowID: ButtonCacheEntry] = [:]
     private(set) var order: [CGWindowID] = []
     private(set) var nodes: [CGWindowID: WindowNode] = [:]
     // The window that gets keyboard input: the front app's focused window, an overlay's
     // document in its place. Linux checks keys and pointer moves against it without asking.
     private(set) var keyFocus: CGWindowID = 0
     private var skipped = Set<CGWindowID>()
+    private var focusedOnce = Set<CGWindowID>()
     private var frames: [CGWindowID: CGRect] = [:]
     private let log = Logger(subsystem: "org.lsm.capture", category: "scene")
 
@@ -193,11 +188,15 @@ final class WindowScene {
     }
 
     private func activationPolicy(for pid: pid_t) -> NSApplication.ActivationPolicy? {
-        if let cached = appPolicyCache[pid] { return cached }
-        guard let running = NSRunningApplication(processIdentifier: pid) else { return nil }
-        let policy = running.activationPolicy
-        appPolicyCache[pid] = policy
-        return policy
+        if let cached = runningAppCache[pid], !cached.isTerminated {
+            return cached.activationPolicy
+        }
+        guard let running = NSRunningApplication(processIdentifier: pid) else {
+            runningAppCache.removeValue(forKey: pid)
+            return nil
+        }
+        runningAppCache[pid] = running
+        return running.activationPolicy
     }
 
     private func candidate(_ w: SCWindow) -> Bool {
@@ -231,8 +230,8 @@ final class WindowScene {
               ax?.role != "AXHelpTag", ax?.role != "AXTooltip" else { return nil }
         for docID in docs where docID != w.windowID {
             guard let df = frames[docID] else { continue }
-            if let cached = buttonCache[docID], !cached.buttons.isEmpty {
-                let buttonUnion = cached.buttons.reduce(CGRect.null) { acc, b in
+            if let existingButtons = nodes[docID]?.buttons, !existingButtons.isEmpty {
+                let buttonUnion = existingButtons.reduce(CGRect.null) { acc, b in
                     acc.union(b.rect.offsetBy(dx: df.minX, dy: df.minY))
                 }
                 if !buttonUnion.isNull && buttonUnion.insetBy(dx: -16, dy: -12).intersects(w.frame) {
@@ -260,7 +259,7 @@ final class WindowScene {
         }
         // Prune exited PIDs via kill(pid, 0) instead of NSWorkspace.runningApplications XPC spam.
         everReportedWindows = everReportedWindows.filter { pid in pids.contains(pid) || kill(pid, 0) == 0 }
-        appPolicyCache = appPolicyCache.filter { pid, _ in pids.contains(pid) || kill(pid, 0) == 0 }
+        runningAppCache = runningAppCache.filter { pid, app in !app.isTerminated && (pids.contains(pid) || kill(pid, 0) == 0) }
         for pid in Array(childrenScannedFor.keys) {
             if let current = candidateIDsByPid[pid] {
                 childrenScannedFor[pid]?.formIntersection(current)
@@ -268,7 +267,6 @@ final class WindowScene {
                 childrenScannedFor.removeValue(forKey: pid)
             }
         }
-        buttonCache = buttonCache.filter { candidateIDs.contains($0.key) }
         let previousAxByID = axByID
         axByID.removeAll(keepingCapacity: true)
         inWindow.removeAll(keepingCapacity: true)
@@ -353,6 +351,7 @@ final class WindowScene {
                 focused[pid] = 0
                 lastFocused[pid] = 0
             }
+            if let wid = focused[pid], wid != 0 { focusedOnce.insert(wid) }
             switch fetchAttribute(app, kAXMainWindowAttribute) {
             case .value(let raw):
                 let (mid, idTimedOut) = idWithTimeout(element(raw))
@@ -444,9 +443,10 @@ final class WindowScene {
             let kind: WindowKind
             let parent: CGWindowID
             var modal = ax?.modal == true || role == "AXSheet" || ax?.panel == true
-            let auxiliary = ax?.auxiliary == true && ax?.dialog == true &&
+            let auxiliary = ax?.auxiliary == true && ax?.dialog == true && !focusedOnce.contains(wid) &&
                 (explicitParent != 0 && explicitParent != wid || doc != 0 && doc != wid)
-            if let former = nodes[wid], former.pid == pid, former.kind != .document {
+            if let former = nodes[wid], former.pid == pid, former.kind != .document,
+               !(former.kind == .suggestion && focusedOnce.contains(wid)) {
                 // AppKit can stop reporting AX metadata before WindowServer stops
                 // reporting a closing surface. Keep its known role until it disappears,
                 // and never keep a dead former.parent if its parent already closed.
@@ -476,8 +476,8 @@ final class WindowScene {
                 // Modal/sheet-like AXUnknown windows (e.g. Chromium Print) must render inline
                 // as a modal dialog anchored to their owner; lighter popups (Find bar, Downloads,
                 // Extensions, custom menus) anchor as .menu.
-                let isPrintOrModal = ax?.modal == true || ax?.title == "Print"
-                if isPrintOrModal {
+                let isModalPopup = ax?.modal == true || w.windowLayer >= modalLayer
+                if isModalPopup {
                     kind = .dialog
                     parent = owner
                     modal = true
@@ -524,7 +524,7 @@ final class WindowScene {
                 continue
             }
             var node = WindowNode(source: w, pid: pid, bounds: w.frame, kind: kind, parent: parent, modal: modal)
-            if kind == .document, let ax = ax?.element { node.buttons = titleButtons(for: wid, window: ax, in: w.frame) }
+            if kind == .document, let ax = ax?.element { node.buttons = titleButtons(ax, in: w.frame) }
             next[wid] = node
         }
 
@@ -561,6 +561,7 @@ final class WindowScene {
             log.info("map \(wid) pid=\(node.pid) layer=\(node.source.windowLayer) kind=\(node.kind.rawValue, privacy: .public) parent=\(node.parent) role=\(ax?.role ?? "-", privacy: .public) subrole=\(ax?.subrole ?? "-", privacy: .public) title=\(ax?.title ?? "-", privacy: .public) closable=\(ax?.closable ?? false) modal=\(node.modal)")
         }
         skipped.formIntersection(candidateIDs)
+        focusedOnce.formIntersection(candidateIDs)
         nodes = next
         let front = frontPID.flatMap { focused[$0] } ?? 0
         keyFocus = next[front]?.kind == .overlay ? next[front]?.parent ?? 0 : (next[front] != nil ? front : 0)
@@ -568,28 +569,12 @@ final class WindowScene {
         order += next.keys.filter { !order.contains($0) }.sorted()
     }
 
-    private func titleButtons(for wid: CGWindowID, window: AXUIElement, in frame: CGRect) -> [(rect: CGRect, enabled: Bool)] {
-        if let cached = buttonCache[wid], cached.size == frame.size {
-            return cached.buttons
-        }
+    private func titleButtons(_ window: AXUIElement, in frame: CGRect) -> [(rect: CGRect, enabled: Bool)] {
         var out: [(rect: CGRect, enabled: Bool)] = []
-        var sawTimeout = false
         for name in [kAXCloseButtonAttribute, kAXMinimizeButtonAttribute, kAXZoomButtonAttribute] {
-            let btnFetch = fetchAttribute(window, name)
-            guard case .value(let rawBtn) = btnFetch, let button = element(rawBtn) else {
-                if case .timedOut = btnFetch { sawTimeout = true }
-                if !sawTimeout { buttonCache[wid] = ButtonCacheEntry(size: frame.size, buttons: []) }
-                return []
-            }
-            let posFetch = fetchAttribute(button, kAXPositionAttribute)
-            let sizeFetch = fetchAttribute(button, kAXSizeAttribute)
-            guard case .value(let p) = posFetch, CFGetTypeID(p) == AXValueGetTypeID(),
-                  case .value(let z) = sizeFetch, CFGetTypeID(z) == AXValueGetTypeID() else {
-                if case .timedOut = posFetch { sawTimeout = true }
-                if case .timedOut = sizeFetch { sawTimeout = true }
-                if !sawTimeout { buttonCache[wid] = ButtonCacheEntry(size: frame.size, buttons: []) }
-                return []
-            }
+            guard let button = element(attribute(window, name)),
+                  let p = attribute(button, kAXPositionAttribute), CFGetTypeID(p) == AXValueGetTypeID(),
+                  let z = attribute(button, kAXSizeAttribute), CFGetTypeID(z) == AXValueGetTypeID() else { return [] }
             var origin = CGPoint.zero, size = CGSize.zero
             guard AXValueGetValue(unsafeDowncast(p, to: AXValue.self), .cgPoint, &origin),
                   AXValueGetValue(unsafeDowncast(z, to: AXValue.self), .cgSize, &size),
@@ -598,7 +583,6 @@ final class WindowScene {
             guard frame.width > rect.maxX, frame.height > rect.maxY, rect.minX >= 0, rect.minY >= 0 else { return [] }
             out.append((rect, attribute(button, kAXEnabledAttribute) as? Bool ?? true))
         }
-        buttonCache[wid] = ButtonCacheEntry(size: frame.size, buttons: out)
         return out
     }
 

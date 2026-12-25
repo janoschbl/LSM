@@ -93,29 +93,40 @@ final class CaptureService {
     // toolbar popovers, and newly opened Chromium popups render immediately instead of sitting
     // at frames:0 while SCStream waits for a post-start repaint or gets suspended (frameStatus=4).
     @discardableResult
-    private nonisolated static func seedFrame(id: CGWindowID, token: UUID, filter: FilterBox,
+    private nonisolated static func seedFrame(id: CGWindowID, token: UUID, output: WindowOutput,
+                                              expectedStreamFrames: Int, filter: FilterBox,
                                               config: ConfigBox, mailbox: VideoMailbox, log: Logger,
                                               onFirstFrame: (@Sendable () -> Void)? = nil) async -> Bool {
         do {
             let image = try await SCScreenshotManager.captureImage(
                 contentFilter: filter.filter, configuration: config.config)
+            guard output.streamFrames == expectedStreamFrames else { return false }
             if let pixels = WindowOutput.pixelBuffer(from: image) {
-                onFirstFrame?()
-                mailbox.push(Capture(buffer: pixels), id: id, token: token)
-                return true
+                guard output.streamFrames == expectedStreamFrames else { return false }
+                if mailbox.push(Capture(buffer: pixels), id: id, token: token,
+                                isSeed: true, expectedStreamFrames: expectedStreamFrames) {
+                    onFirstFrame?()
+                    return true
+                }
+                return false
             }
             log.warning("seedFrame pixelBuffer nil wid=\(id) size=\(image.width)x\(image.height) bpc=\(image.bitsPerComponent) cs=\(String(describing: image.colorSpace?.name), privacy: .public)")
         } catch {
             log.warning("seedFrame captureImage wid=\(id) failed: \(error.localizedDescription, privacy: .public)")
         }
+        guard output.streamFrames == expectedStreamFrames else { return false }
         do {
             let sample = try await SCScreenshotManager.captureSampleBuffer(
                 contentFilter: filter.filter, configuration: config.config)
+            guard output.streamFrames == expectedStreamFrames else { return false }
             if let pixels = sample.imageBuffer,
                CVPixelBufferGetPixelFormatType(pixels) == kCVPixelFormatType_32BGRA {
-                onFirstFrame?()
-                mailbox.push(Capture(buffer: pixels), id: id, token: token)
-                return true
+                if mailbox.push(Capture(buffer: pixels), id: id, token: token,
+                                isSeed: true, expectedStreamFrames: expectedStreamFrames) {
+                    onFirstFrame?()
+                    return true
+                }
+                return false
             } else {
                 let fmt = sample.imageBuffer.map { CVPixelBufferGetPixelFormatType($0) } ?? 0
                 log.warning("seedFrame captureSampleBuffer unusable wid=\(id) fmt=\(fmt)")
@@ -136,6 +147,8 @@ final class CaptureService {
                   activeValue.output.streamFrames <= maxStreamFrames,
                   !(skipIfHasFrame && box.hasFrame(for: id, token: token)),
                   let node = self.scene.nodes[id] else { return }
+            let output = activeValue.output
+            let expectedStreamFrames = output.streamFrames
             let filter = FilterBox(filter: SCContentFilter(desktopIndependentWindow: node.source))
             let scale = CGFloat(filter.filter.pointPixelScale)
             let config = ConfigBox(config: Self.screenshotConfiguration(
@@ -144,7 +157,9 @@ final class CaptureService {
             // Execute SCScreenshotManager + sRGB pixelBuffer conversion + mailbox.push()
             // completely off @MainActor so popup frame delivery can never be delayed by UI work.
             Task.detached(priority: .userInitiated) {
-                await Self.seedFrame(id: id, token: token, filter: filter, config: config, mailbox: box, log: log)
+                await Self.seedFrame(id: id, token: token, output: output,
+                                     expectedStreamFrames: expectedStreamFrames,
+                                     filter: filter, config: config, mailbox: box, log: log)
             }
         }
     }
@@ -158,6 +173,7 @@ final class CaptureService {
     private var mailbox: VideoMailbox?
     private var clipCount = 0
     private var lastActivity = Date()
+    private var lastUserInput = Date.distantPast
     private var lastThrottleDown = Date.distantPast
     private var resizePendingUntil = Date.distantPast
     private var idlePixelTimes: [Date] = []
@@ -180,10 +196,10 @@ final class CaptureService {
             return
         }
         // Require >=5.0s dwell after throttling down and a sustained burst (>=3 substantial
-        // frames in 2.0s) before unthrottling on background pixels alone.
+        // frames in 3.5s) before unthrottling on background pixels alone (unfocused windows idle at 1fps).
         if now.timeIntervalSince(lastThrottleDown) < 5.0 { return }
         idlePixelTimes.append(now)
-        idlePixelTimes.removeAll { now.timeIntervalSince($0) > 2.0 }
+        idlePixelTimes.removeAll { now.timeIntervalSince($0) > 3.5 }
         if idlePixelTimes.count >= 3 {
             idlePixelTimes.removeAll(keepingCapacity: true)
             lastActivity = now
@@ -194,7 +210,9 @@ final class CaptureService {
     }
 
     private func noteUserActivity(sceneWake: Bool = false) {
-        lastActivity = Date()
+        let now = Date()
+        lastActivity = now
+        lastUserInput = now
         idlePixelTimes.removeAll(keepingCapacity: true)
         if isIdleThrottled {
             isIdleThrottled = false
@@ -341,6 +359,7 @@ final class CaptureService {
             return
         }
         lastActivity = Date()
+        lastUserInput = Date()
         lastThrottleDown = .distantPast
         idlePixelTimes.removeAll(keepingCapacity: true)
         isIdleThrottled = false
@@ -410,7 +429,8 @@ final class CaptureService {
                 lastPacket = previous
             }
             let menuOpen = active.keys.contains { scene.nodes[$0]?.kind == .menu }
-            let waitMs = burst > Date() ? 80 : (menuOpen ? 160 : (isIdleThrottled ? 3000 : 1500))
+            let recentInput = Date().timeIntervalSince(lastUserInput) < 5.0
+            let waitMs = burst > Date() ? 80 : (menuOpen ? 160 : (recentInput ? 300 : (isIdleThrottled ? 3000 : 1500)))
             let wake = await waker.wait(waitMs)
             if wake == .scene {
                 burst = Date(timeIntervalSinceNow: 1.5)
@@ -421,7 +441,7 @@ final class CaptureService {
         clipTask.cancel()
         waker.stop()
         isIdleThrottled = false
-        box.finish()
+        box.finish(drainNotice: true)
         let tearingDown = active.values.map { StreamBox(stream: $0.stream, output: $0.output) }
         active.removeAll()
         failed.removeAll()
@@ -586,7 +606,8 @@ final class CaptureService {
             let log = self.log
             Task.detached(priority: .userInitiated) { [weak self] in
                 let seeded = await Self.seedFrame(
-                    id: id, token: token, filter: filter, config: seedCfg,
+                    id: id, token: token, output: item.output, expectedStreamFrames: 0,
+                    filter: filter, config: seedCfg,
                     mailbox: box, log: log, onFirstFrame: { onceFirst.fire("seed") }
                 )
                 guard !box.stopped else { return }
@@ -645,7 +666,7 @@ final class CaptureService {
                     // nested submenu, or toolbar popover that finished painting before startCapture),
                     // seed one frame via SCScreenshotManager without contending with startCapture().
                     // Document windows seed after startCapture(); non-document popups already
-                    // launched detached seeds at 20ms and 450ms in parallel with startCapture().
+                    // seeded via the Seed-First pipeline before starting their streams.
                     if scene.nodes[id]?.kind == .document {
                         scheduleSeed(id: id, token: token, delayMs: 200, maxStreamFrames: 0)
                         scheduleSeed(id: id, token: token, delayMs: 650, maxStreamFrames: 1, skipIfHasFrame: false)
