@@ -29,6 +29,8 @@ Run these from a second terminal.
 | `lsm integration` | Shows what this distro and desktop support. |
 | `lsm desktop <bundle> [name]` | Adds an app menu entry for a Mac app. `--remove` takes it away. |
 | `lsm shell [command]` | Opens a shell, or runs one command, inside the runtime. |
+| `lsm mount [dir]` | Mounts the macOS home folder on Linux (default `~/MacHome`). See [Mount macOS files](#mount-macos-files). |
+| `lsm unmount [dir]` | Unmounts the macOS home folder (default `~/MacHome`). |
 | `lsm screenshot <file.png>` | Saves the runtime's screen as a PNG, or as a PPM with a `.ppm` name. See [Drive macOS from a script](#drive-macos-from-a-script). |
 | `lsm move`, `click`, `drag`, `scroll`, `key`, `type` | Send pointer and keyboard input to the runtime. |
 | `lsm status` | Prints the window session as JSON. |
@@ -69,6 +71,18 @@ lsm type 'Hello, world'
 - `type` knows the characters of a US keyboard and expects macOS to use that layout. Put `--` before text that starts with `--`. Don't type passwords this way: other programs on your computer can read the command line.
 - `--json` prints the result as JSON. The exit code is 0 on success, 1 when the runtime didn't take the command, and 2 for a wrong argument.
 - Run one command at a time. QEMU answers one client per socket, so a second command can fail while a long `type` runs.
+
+## Mount macOS files
+
+```sh
+lsm mount           # mounts /Users/wsm at ~/MacHome
+lsm unmount         # unmounts ~/MacHome
+```
+
+- **Host requirements**: `sshfs` (and `fusermount3`) must be installed on Linux. `python3` is also needed on the host for the `AF_VSOCK` fast path.
+- **Transport**: When `/dev/vsock` and a guest vsock CID are available, `lsm mount` uses `lsm-vsock-sftp` to authenticate a one-time token over SSH and hand off SFTP directly to `AF_VSOCK`.
+- **Guest `python3` requirement**: The `AF_VSOCK` listener runs via `python3` inside macOS (Homebrew Python or `/usr/bin/python3` when Xcode Command Line Tools are installed, e.g. via `lsm capture-setup`). On a clean macOS guest without Command Line Tools or Homebrew Python, `lsm-vsock-sftp` skips `/usr/bin/python3` (so macOS does not pop up the Command Line Tools installer dialog) and falls back transparently to `sshfs` over SSH/TCP.
+- Set `LSM_MOUNT_TRANSPORT=tcp` to force the plain SSH/TCP path.
 
 ## Troubleshooting
 

@@ -28,6 +28,11 @@ add_test(NAME capture-frame COMMAND lsm-capture-frame-test)
 
 add_test(NAME prepare-prebuilt COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/prepare_prebuilt.sh ${PROJECT_SOURCE_DIR}/src/lsm/lsm-prepare.sh)
 
+add_executable(lsm-vsock-mount-test vsock_mount.cpp)
+target_compile_options(lsm-vsock-mount-test PRIVATE -Wall -Wextra)
+target_link_libraries(lsm-vsock-mount-test PRIVATE lsmcore)
+add_test(NAME vsock-mount COMMAND lsm-vsock-mount-test)
+
 find_package(SDL3 REQUIRED CONFIG)
 add_executable(lsm-direct-input-clipboard-test direct_input_clipboard.cpp ${PROJECT_SOURCE_DIR}/src/lsm/sdl_presenter.cpp)
 target_compile_options(lsm-direct-input-clipboard-test PRIVATE -Wall -Wextra -Wno-missing-field-initializers)

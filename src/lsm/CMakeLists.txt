@@ -52,7 +52,7 @@ if(WAYLAND_CLIENT_FOUND)
 endif()
 
 install(TARGETS lsm RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(PROGRAMS lsm-prepare.sh DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm)
+install(PROGRAMS lsm-prepare.sh ${PROJECT_SOURCE_DIR}/scripts/lsm-vsock-sftp DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm)
 install(DIRECTORY ${PROJECT_SOURCE_DIR}/src/lsm-guest/ DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm/lsm-guest)
 install(FILES ${PROJECT_SOURCE_DIR}/assets/branding/lsm-mac.svg
         DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)

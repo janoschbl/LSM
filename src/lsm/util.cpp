@@ -315,6 +315,87 @@ std::string prepare_script() {
     return fs::exists(src) ? src : std::string();
 }
 
+std::string vsock_sftp_helper() {
+    if (std::string d = self_dir(); !d.empty())
+        for (auto c : {fs::path(d) / "../share/lsm/lsm-vsock-sftp", fs::path(d) / "lsm-vsock-sftp"})
+            if (fs::exists(c)) return fs::weakly_canonical(c).string();
+    const fs::path user_copy = fs::path(lsm_root()) / "lsm-vsock-sftp";
+    if (fs::exists(user_copy)) return fs::weakly_canonical(user_copy).string();
+    const std::string src = LSM_SOURCE_DIR "/scripts/lsm-vsock-sftp";
+    return fs::exists(src) ? src : std::string();
+}
+
+uint32_t vm_vsock_cid(const std::string& vm) {
+    const std::string toml = read_file(vm_dir(vm) + "/vm.toml");
+    std::smatch m;
+    if (std::regex_search(toml, m, std::regex("guest-cid=([0-9]+)"))) {
+        try {
+            return static_cast<uint32_t>(std::stoul(m[1].str()));
+        } catch (...) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+// The helper starts through `env python3`; without it the mount has to go over TCP.
+static bool have_python3() {
+    std::stringstream dirs(std::getenv("PATH") ? std::getenv("PATH") : "/usr/bin:/bin");
+    for (std::string d; std::getline(dirs, d, ':');)
+        if (!d.empty() && access((d + "/python3").c_str(), X_OK) == 0) return true;
+    return false;
+}
+
+std::string mount_path(const std::string& path) {
+    std::error_code ec;
+    fs::path p = fs::absolute(path, ec).lexically_normal();
+    if (!p.has_filename()) p = p.parent_path();   // trailing slash
+    const fs::path parent = fs::weakly_canonical(p.parent_path(), ec);
+    return ec ? p.string() : (parent / p.filename()).string();
+}
+
+bool is_mounted(const std::string& path) {
+    const std::string want = mount_path(path);
+    std::istringstream lines(read_file("/proc/self/mountinfo"));
+    for (std::string l; std::getline(lines, l);) {
+        std::istringstream f(l);
+        std::string skip, raw, at;
+        f >> skip >> skip >> skip >> skip >> raw;
+        for (size_t i = 0; i < raw.size(); ++i) {   // space, tab, newline and backslash are \ooo
+            if (raw[i] == '\\' && i + 3 < raw.size()) {
+                at += static_cast<char>(std::stoi(raw.substr(i + 1, 3), nullptr, 8));
+                i += 3;
+            } else {
+                at += raw[i];
+            }
+        }
+        if (at == want) return true;
+    }
+    return false;
+}
+
+std::vector<std::string> sshfs_mount_argv(const std::string& vm, const std::string& target, int ssh_port) {
+    const std::string helper = vsock_sftp_helper();
+    const bool force_tcp = env("MOUNT_TRANSPORT") == "tcp";
+    if (!force_tcp && !helper.empty() && have_python3() && fs::exists("/dev/vsock") && vm_vsock_cid(vm) > 0) {
+        return {
+            "sshfs",
+            "-o", "ssh_command=" + helper,
+            "-o", "reconnect,cache=yes,kernel_cache,compression=no",
+            "wsm@127.0.0.1:/Users/wsm", target
+        };
+    }
+    return {
+        "sshfs",
+        "-o", "IdentityFile=" + guest_key(),
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "reconnect,ServerAliveInterval=15,cache=yes,kernel_cache,compression=no",
+        "-p", std::to_string(ssh_port),
+        "wsm@127.0.0.1:/Users/wsm", target
+    };
+}
+
 namespace {
 // Live children (each leads its own process group), for the signal handler below. Fixed slots,
 // so the handler only reads atomics.
