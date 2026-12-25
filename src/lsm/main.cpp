@@ -21,8 +21,11 @@
 #include "streamer.hpp"
 #include "util.hpp"
 
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -90,6 +93,77 @@ std::string current_resolution() {
     return toml.substr(p, toml.find('"', p) - p);
 }
 
+int configured_idle_pause_secs() {
+    std::string raw = env("IDLE_PAUSE_SECS");
+    if (raw.empty()) raw = setting("idle-pause");
+    if (raw.empty()) return 0;
+    try {
+        size_t pos = 0;
+        const int v = std::stoi(raw, &pos);
+        return (pos == raw.size() && v >= 0) ? v : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Holds an open "hold" connection on the running `lsm run` session socket so idle auto-pause
+// stays suppressed while headless commands (lsm shell, lsm install) are active.
+class SessionHold {
+public:
+    SessionHold() {
+        const std::string p = session_socket();
+        if (p.size() >= sizeof(sockaddr_un::sun_path)) return;
+        int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (s < 0) return;
+        timeval tv{2, 0};
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        sockaddr_un a{};
+        a.sun_family = AF_UNIX;
+        std::strncpy(a.sun_path, p.c_str(), sizeof(a.sun_path) - 1);
+        if (connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+            close(s);
+            return;
+        }
+        const char msg[] = "hold\n";
+        if (write(s, msg, sizeof(msg) - 1) != static_cast<ssize_t>(sizeof(msg) - 1)) {
+            close(s);
+            return;
+        }
+        char buf[64];
+        ssize_t n = read(s, buf, sizeof(buf) - 1);
+        if (n <= 0) {
+            close(s);
+            return;
+        }
+        buf[n] = '\0';
+        if (std::strncmp(buf, "ok", 2) != 0) {
+            close(s);
+            return;
+        }
+        fd_ = s;
+    }
+    ~SessionHold() { if (fd_ >= 0) close(fd_); }
+    SessionHold(const SessionHold&) = delete;
+    SessionHold& operator=(const SessionHold&) = delete;
+    bool active() const { return fd_ >= 0; }
+private:
+    int fd_ = -1;
+};
+
+bool vm_is_paused() {
+    std::string reply;
+    if (session_request("status", reply, 1000) && reply.find("\"paused\":true") != std::string::npos)
+        return true;
+    reply.clear();
+    if (QmpClient(vm_dir(kVm) + "/qmp.sock").execute(R"({"execute":"query-status"})", reply, 1000)) {
+        if (reply.find("\"paused\"") != std::string::npos || reply.find("\"running\": false") != std::string::npos ||
+            reply.find("\"running\":false") != std::string::npos)
+            return true;
+    }
+    return false;
+}
+
 void apply_profile() {
     const std::string d = vm_dir(kVm);
     if (std::string want = wanted_resolution(host_area()); !want.empty() && want != current_resolution()) {
@@ -139,7 +213,8 @@ bool ensure_running() {
         if (!started) { std::cerr << out << "\nThe macOS runtime didn't start.\n"; return false; }
     } else {
         std::string r;
-        QmpClient(vm_dir(kVm) + "/qmp.sock").execute("{\"execute\":\"cont\"}", r);   // paused: resume
+        if (!session_request("wake", r, 2000))
+            QmpClient(vm_dir(kVm) + "/qmp.sock").execute("{\"execute\":\"cont\"}", r);   // paused: resume
     }
     return true;
 }
@@ -154,10 +229,29 @@ std::string wait_for_capture(Streamer& st, int attempts) {
 
 // The running session's control socket: one line per request ("open <app>"), one line back.
 void serve(Streamer& st, SdlPresenter& view, int lsock) {
+    struct Client {
+        std::thread t;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+    std::vector<Client> clients;
+    auto reap_done = [&] {
+        for (auto it = clients.begin(); it != clients.end();) {
+            if (it->done->load()) {
+                if (it->t.joinable()) it->t.join();
+                it = clients.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
     for (;;) {
         int c = accept4(lsock, nullptr, nullptr, SOCK_CLOEXEC);
-        if (c < 0) return;
-        std::thread([&st, &view, c] {
+        reap_done();
+        if (c < 0) break;
+        timeval tv{5, 0};
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        clients.push_back({std::thread([&st, &view, c, done] {
             std::string req;
             char buf[4096];
             ssize_t n;
@@ -166,10 +260,33 @@ void serve(Streamer& st, SdlPresenter& view, int lsock) {
                 if (req.find('\n') != std::string::npos) break;
             }
             while (!req.empty() && (req.back() == '\n' || req.back() == '\r')) req.pop_back();
+            if (req == "hold") {
+                st.add_awake_hold();
+                const char ok[] = "ok\n";
+                ssize_t w = write(c, ok, sizeof(ok) - 1);
+                (void)w;
+                while (st.running()) {
+                    pollfd pfd{c, POLLIN, 0};
+                    int pr = poll(&pfd, 1, 200);
+                    if (pr > 0) {
+                        char tmp[64];
+                        if (read(c, tmp, sizeof(tmp)) <= 0) break;
+                    } else if (pr < 0 && errno != EINTR) {
+                        break;
+                    }
+                }
+                st.release_awake_hold();
+                close(c);
+                done->store(true);
+                return;
+            }
             std::string reply;
             if (req.rfind("open ", 0) == 0) {
+                st.wake_vm();
                 auto err = wait_for_capture(st, 600);
                 reply = err.empty() && st.launch_app(req.substr(5), err) ? "ok" : "error " + err;
+            } else if (req == "wake") {
+                reply = st.wake_vm() ? "ok" : "error could not resume macOS";
             } else if (req == "status") {
                 reply = st.debug_json();
             } else if (req == "quit") {
@@ -182,8 +299,11 @@ void serve(Streamer& st, SdlPresenter& view, int lsock) {
             ssize_t w = write(c, reply.data(), reply.size());
             (void)w;
             close(c);
-        }).detach();
+            done->store(true);
+        }), done});
     }
+    for (auto& cl : clients)
+        if (cl.t.joinable()) cl.t.join();
 }
 
 int listen_control() {
@@ -220,12 +340,26 @@ int cmd_pause() {
     return 0;
 }
 
+int cmd_wake() {
+    std::string reply;
+    if (request("wake", reply)) {
+        std::cout << reply << "\n";
+        return reply == "ok" ? 0 : 1;
+    }
+    if (!QmpClient(vm_dir(kVm) + "/qmp.sock").execute(R"({"execute":"cont"})", reply)) {
+        std::cerr << "Could not resume macOS. Is the runtime running?\n";
+        return 1;
+    }
+    std::cout << "ok\n";
+    return 0;
+}
+
 CaptureMode configured_capture_mode() {
     return setting("capture-mode") == "independent" ? CaptureMode::Independent : CaptureMode::DesktopCrop;
 }
 
 int cmd_run(const std::vector<std::string>& apps, CaptureMode mode = configured_capture_mode(),
-            bool explicit_mode = false) {
+            bool explicit_mode = false, int idle_pause_secs = configured_idle_pause_secs()) {
     std::string reply;
     if (request("status", reply)) {
         if (explicit_mode && reply.find(mode == CaptureMode::Independent ? "\"capture\":\"independent\"" :
@@ -248,6 +382,9 @@ int cmd_run(const std::vector<std::string>& apps, CaptureMode mode = configured_
     std::string err;
     if (!view.init(err)) { std::cerr << "SDL: " << err << "\n"; return 1; }
     Streamer st(view, kVm, kSshPort, mode);
+    st.set_idle_pause_secs(idle_pause_secs);
+    if (idle_pause_secs > 0)
+        log_line("lsm", "idle-pause enabled (" + std::to_string(idle_pause_secs) + "s with 0 visible windows)");
     view.attach(&st);
     st.start(apps);
     int ls = listen_control();
@@ -305,7 +442,12 @@ int cmd_doctor() {
     line(fs::exists(lsm_root() + "/runtime-ready"), "macOS installed and set up for LSM", "lsm setup --accept-license");
     bool up = vm_running();
     line(up, "runtime running", "lsm run");
-    if (up) line(ssh_ready(), "macOS reachable over SSH", "wait for it to boot, or: lsm setup --repair");
+    if (up) {
+        if (vm_is_paused())
+            line(true, "macOS paused in memory (run lsm wake or lsm open to resume)");
+        else
+            line(ssh_ready(), "macOS reachable over SSH", "wait for it to boot, or: lsm setup --repair");
+    }
     std::string reply;
     line(request("status", reply), "window session (lsm run) active");
     if (rc) { std::cout << "\nreims-ctl doctor:\n"; run({reims_ctl_bin(), "doctor"}, &out, 60000); std::cout << out; }
@@ -315,6 +457,7 @@ int cmd_doctor() {
 int cmd_install(const std::string& file) {
     if (!fs::exists(file)) { std::cerr << file << ": not found\n"; return 1; }
     if (!ensure_running()) return 1;
+    SessionHold hold;
     for (int i = 0; i < 120 && !ssh_ready(5000); ++i) sleep_ms(2000);
     auto ex = [](const std::string& c, std::string* out = nullptr, int64_t to = 60000) {
         auto a = ssh_argv(kSshPort);
@@ -516,6 +659,9 @@ int cmd_config(const std::vector<std::string>& rest) {
         {"preload-apps", {"3", "0", "1", "2", "4", "5", "6", "7", "8", "9"},
          "how many of the Mac apps opened last to start hidden when the window session connects,\n"
          "    so opening them takes a fraction of a second. 0 turns it off. Costs memory in macOS."},
+        {"idle-pause", {"0", "60", "120", "180", "300"},
+         "seconds with no visible Mac windows before auto-pausing the VM to 0% CPU (0 disables).\n"
+         "    Suppressed during lsm shell, lsm install, and active sshfs mounts. Override via --idle-pause-secs or $LSM_IDLE_PAUSE_SECS."},
         {"start-at-login", {"no", "yes"},
          "yes: start macOS when you log in, so Mac apps open in seconds. Apps set to open at login\n"
          "    (lsm app <bundle> login on) start macOS anyway."},
@@ -562,10 +708,11 @@ void usage() {
         "  lsm setup --accept-license     download macOS from Apple and set it up (unattended, ~1-2 h)\n"
         "  lsm setup --repair             only redo the account/SSH/auto-login step\n"
         "  lsm setup ... --vm-dir <dir>   put macOS in <dir> (before it is set up)\n"
-        "  lsm run [--independent|--desktop-crop] [app ...]  show macOS app windows\n"
+        "  lsm run [--independent|--desktop-crop] [--idle-pause-secs N] [app ...]  show macOS app windows\n"
         "  lsm capture-setup              install the independent capture helper in macOS\n"
         "  lsm disconnect                 close the window session; keep macOS running\n"
         "  lsm pause                      close the window session and pause macOS until lsm open or run\n"
+        "  lsm wake                       resume an idle-paused macOS VM\n"
         "  lsm status                     show capture mode and current guest windows\n"
         "  lsm open <app>                 open a Mac app: bundle id (com.apple.Safari), name, or /path\n"
         "  lsm install <file>             install a .dmg/.pkg/.zip/.app into the runtime\n"
@@ -601,7 +748,7 @@ int main(int argc, char** argv) {
     const std::string cmd = args[0];
     std::vector<std::string> rest(args.begin() + 1, args.end());
     // These take no arguments: `lsm stop --help` must not shut macOS down.
-    for (const char* bare : {"doctor", "status", "pause", "stop", "integration", "disconnect"})
+    for (const char* bare : {"doctor", "status", "pause", "wake", "stop", "integration", "disconnect"})
         if (cmd == bare && !rest.empty()) { usage(); return 2; }
     if (cmd == "doctor") return cmd_doctor();
     if (cmd == "prepare" && rest.empty()) {
@@ -645,12 +792,40 @@ int main(int argc, char** argv) {
     if (cmd == "run") {
         CaptureMode mode = configured_capture_mode();
         bool explicit_mode = false;
-        if (!rest.empty() && (rest.front() == "--independent" || rest.front() == "--desktop-crop")) {
-            mode = rest.front() == "--independent" ? CaptureMode::Independent : CaptureMode::DesktopCrop;
-            explicit_mode = true;
-            rest.erase(rest.begin());
+        int idle_pause_secs = configured_idle_pause_secs();
+        while (!rest.empty()) {
+            if (rest.front() == "--independent" || rest.front() == "--desktop-crop") {
+                mode = rest.front() == "--independent" ? CaptureMode::Independent : CaptureMode::DesktopCrop;
+                explicit_mode = true;
+                rest.erase(rest.begin());
+            } else if (rest.front() == "--idle-pause-secs" && rest.size() >= 2) {
+                try {
+                    size_t pos = 0;
+                    const int v = std::stoi(rest[1], &pos);
+                    if (pos != rest[1].size() || v < 0) { usage(); return 2; }
+                    idle_pause_secs = v;
+                } catch (...) {
+                    usage();
+                    return 2;
+                }
+                rest.erase(rest.begin(), rest.begin() + 2);
+            } else if (rest.front().rfind("--idle-pause-secs=", 0) == 0) {
+                const std::string val = rest.front().substr(18);
+                try {
+                    size_t pos = 0;
+                    const int v = std::stoi(val, &pos);
+                    if (pos != val.size() || v < 0) { usage(); return 2; }
+                    idle_pause_secs = v;
+                } catch (...) {
+                    usage();
+                    return 2;
+                }
+                rest.erase(rest.begin());
+            } else {
+                break;
+            }
         }
-        return cmd_run(rest, mode, explicit_mode);
+        return cmd_run(rest, mode, explicit_mode, idle_pause_secs);
     }
     if (cmd == "capture-setup" && rest.empty()) {
         if (!ensure_running() || !ssh_ready(30000)) return 1;
@@ -667,6 +842,11 @@ int main(int argc, char** argv) {
     if (cmd == "integration") return cmd_integration();
     if (cmd == "status") { std::string r; if (!request("status", r)) { std::cout << "no session\n"; return 1; } std::cout << r << "\n"; return 0; }
     if (cmd == "shell") {
+        SessionHold hold;
+        if (!hold.active() && vm_running()) {
+            std::string wr;
+            QmpClient(vm_dir(kVm) + "/qmp.sock").execute(R"({"execute":"cont"})", wr);
+        }
         auto a = ssh_argv(kSshPort);
         a.insert(a.begin() + 1, "-t");
         std::string c;
@@ -675,13 +855,24 @@ int main(int argc, char** argv) {
         std::vector<char*> av;
         for (auto& s : a) av.push_back(s.data());
         av.push_back(nullptr);
-        execvp(av[0], av.data());
-        perror("ssh");
-        return 1;
+        // Keep the parent alive while ssh runs so SessionHold stays open until the command finishes.
+        pid_t pid = fork();
+        if (pid < 0) { perror("fork"); return 1; }
+        if (pid == 0) {
+            execvp(av[0], av.data());
+            perror("ssh");
+            _exit(127);
+        }
+        auto prev_int = std::signal(SIGINT, SIG_IGN);
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        std::signal(SIGINT, prev_int);
+        return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
     }
     if (cmd == "config") return cmd_config(rest);
     if (cmd == "disconnect") { std::string r; request("quit", r); return 0; }
     if (cmd == "pause") return cmd_pause();
+    if (cmd == "wake") return cmd_wake();
     if (cmd == "stop") {
         std::string r;
         request("quit", r);   // close the window session first

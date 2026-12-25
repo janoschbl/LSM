@@ -9,6 +9,7 @@
 | `window-mode` | `floating` (default), `tiled` | `tiled` is experimental. Hyprland tiles macOS windows like any other app. See [Tiling](hyprland.md#tile-app-windows-experimental). |
 | `capture-mode` | `desktop-crop` (default), `independent` | Stream each Mac window separately and match its size to Linux. See [Independent capture](hyprland.md#independent-window-capture). |
 | `inline-modals` | `on` (default), `off` | Experimental. In independent capture, attached dialogs such as Save stay inside their app's window. `off` restores separate dialog windows. |
+| `idle-pause` | `0` (default), `60`, `120`, `180`, `300` | Seconds with zero visible Mac windows before `lsm run` pauses the VM in memory to save CPU (`0` disables). Resumes automatically on `lsm open`, `lsm wake`, `lsm shell`, or `lsm install`, and stays suppressed while `lsm shell`, `lsm install`, or an `sshfs` mount to the guest is active. |
 | `start-at-login` | `no` (default), `yes` | Starts macOS when you log in, so Mac apps open in seconds. Writes `~/.config/autostart/lsm.desktop`, or an `exec-once` hook on Hyprland without uwsm. |
 
 The LSM app and `lsm app` also keep these in the same file. Change them through the app or `lsm app`, which also update the files that depend on them:
@@ -34,6 +35,7 @@ Set these variables in the terminal where you run `lsm run`.
 | `LSM_KEYBOARD=de` | Sets the macOS keyboard layout. Otherwise LSM reads `XKBLAYOUT` from `/etc/vconsole.conf`. |
 | `LSM_TILE_DEBUG=1` | Logs every window drag that tiling makes in macOS. |
 | `LSM_SKIP_SPACE_CHECK=1` | Lets setup start when the free-space check fails. |
+| `LSM_IDLE_PAUSE_SECS=60` | Overrides the `idle-pause` setting for `lsm run` (seconds with no visible windows before auto-pausing; `0` disables). |
 | `LSM_ROOT=/path` | Stores LSM's runtime state here instead of under `$XDG_DATA_HOME/lsm`, which is usually `~/.local/share/lsm`. |
 
 ## Coming from the WSM Linux port
