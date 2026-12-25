@@ -320,8 +320,9 @@ void Streamer::set_guest_clipboard(const std::string& text) {
     if (text.empty() || text.size() > 1000000 || !watching_.load()) return;
     {
         std::lock_guard<std::mutex> lk(clip_mu_);
-        if (text == last_clip_) return;   // came from the guest
-        last_clip_ = text;
+        ClipEntry next{ClipEntry::Kind::Text, text};
+        if (next == last_clip_) return;   // came from the guest
+        last_clip_ = std::move(next);
         pending_clip_ = PendingClip{false, text};
     }
     clip_cv_.notify_one();
@@ -331,8 +332,9 @@ void Streamer::set_guest_clipboard_png(const std::string& png) {
     if (png.empty() || png.size() > 16u * 1024u * 1024u || !watching_.load()) return;
     {
         std::lock_guard<std::mutex> lk(clip_mu_);
-        if (png == last_clip_png_) return;   // came from the guest
-        last_clip_png_ = png;
+        ClipEntry next{ClipEntry::Kind::Png, png};
+        if (next == last_clip_) return;   // came from the guest
+        last_clip_ = std::move(next);
         pending_clip_ = PendingClip{true, png};
     }
     clip_cv_.notify_one();
@@ -589,8 +591,9 @@ void Streamer::watch_loop() {
                     std::string text = b64_decode(line.substr(2));
                     {
                         std::lock_guard<std::mutex> lk(clip_mu_);
-                        if (text == last_clip_) continue;
-                        last_clip_ = text;
+                        ClipEntry next{ClipEntry::Kind::Text, text};
+                        if (next == last_clip_) continue;
+                        last_clip_ = std::move(next);
                     }
                     out_.guest_clipboard(text);
                 } else if (line.rfind("W", 0) == 0) {

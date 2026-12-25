@@ -24,9 +24,11 @@ void check(bool passed, const char* message) {
 
 int main() {
     // 1. scancode_to_qcode() mappings including LANG1/LANG2 and F13..F24.
-    check(std::string(scancode_to_qcode(SDL_SCANCODE_LANG1)) == "caps_lock",
-          "LANG1 maps to caps_lock");
-    check(std::string(scancode_to_qcode(SDL_SCANCODE_LANG2)) == "lang2",
+    check(std::string(scancode_to_qcode(SDL_SCANCODE_LANG1, true)) == "caps_lock",
+          "LANG1 maps to caps_lock on Korean layouts");
+    check(std::string(scancode_to_qcode(SDL_SCANCODE_LANG1, false)) == "lang1",
+          "LANG1 maps to lang1 on non-Korean layouts");
+    check(std::string(scancode_to_qcode(SDL_SCANCODE_LANG2, false)) == "lang2",
           "LANG2 maps to lang2");
     check(std::string(scancode_to_qcode(SDL_SCANCODE_LCTRL)) == "meta_l",
           "LCTRL maps to macOS Command (meta_l)");
@@ -80,11 +82,17 @@ int main() {
           "key-repeat appends 4th token 1 on down+repeat");
     check(format_guest_key(67, "backspace", false, true) == "evkey 67 backspace 0",
           "key-up never appends repeat token");
-    check(should_use_guest_key("a", true, 2), "normal keys use guest CGEventPost on protocol 2");
-    check(!should_use_guest_key("caps_lock", true, 2),
+    check(should_use_guest_key("a", true, 3), "normal keys use guest CGEventPost on protocol 3");
+    check(!should_use_guest_key("caps_lock", true, 3),
           "caps_lock must bypass guest CGEventPost so QMP HID handles Caps Lock");
-    check(!should_use_guest_key("a", true, 1) && !should_use_guest_key("a", false, 2),
-          "guest CGEventPost disabled on protocol < 2 or when unsupported");
+    check(!should_use_guest_key("a", true, 2) && !should_use_guest_key("a", true, 1) &&
+          !should_use_guest_key("a", false, 3),
+          "guest CGEventPost disabled on protocol < 3 or when unsupported");
+    check(next_protocol_version(3, "L") == 2 &&
+          next_protocol_version(2, "L") == 1 &&
+          next_protocol_version(1, "L") == 0 &&
+          next_protocol_version(3, "") == 0,
+          "VIDEO protocol negotiation steps down 3 -> 2 -> 1 only on L");
     check(classify_guest_key_reply("OK") == GuestReplyAction::Done &&
           classify_guest_key_reply("SEC") == GuestReplyAction::FallbackQmp &&
           classify_guest_key_reply("") == GuestReplyAction::FallbackQmp &&
@@ -121,6 +129,27 @@ int main() {
           !parse_clipboard_image_header("CI 100 extra", sz) &&
           !parse_clipboard_image_header("C 100", sz),
           "parse_clipboard_image_header rejects zero, >16MiB, or malformed headers");
+
+    // 6. Unified clipboard state: Text A -> PNG -> Text A and late wl-paste echo suppression.
+    {
+        ClipboardSync cs;
+        // Host copies Text A -> Guest copies PNG -> Host copies Text A again.
+        check(cs.accept_from_host(ClipEntry::Kind::Text, "A", 100, true), "first host text A syncs");
+        cs.set_from_guest(ClipEntry::Kind::Png, "PNG1", 200, false);
+        cs.note_wl_write(ClipEntry::Kind::Png, "PNG1", 205);
+        check(!cs.accept_from_host(ClipEntry::Kind::Png, "PNG1", 220, true), "own wl-copy PNG echo suppressed");
+        check(cs.accept_from_host(ClipEntry::Kind::Text, "A", 300, true), "repeated host text A syncs after PNG");
+
+        // Late echo race: Guest copies Text X, then Guest copies PNG Y before Text X's wl-paste echo arrives.
+        cs.set_from_guest(ClipEntry::Kind::Text, "X", 400, true);
+        cs.note_wl_write(ClipEntry::Kind::Text, "X", 405);
+        cs.set_from_guest(ClipEntry::Kind::Png, "PNG2", 410, false);
+        cs.note_wl_write(ClipEntry::Kind::Png, "PNG2", 415);
+        check(!cs.accept_from_host(ClipEntry::Kind::Text, "X", 430, true), "late wl-paste echo of Text X suppressed");
+        check(!cs.accept_from_host(ClipEntry::Kind::Text, "X", 435, false), "late SDL echo of Text X suppressed");
+        check(!cs.accept_from_host(ClipEntry::Kind::Png, "PNG2", 440, true), "wl-paste echo of PNG2 suppressed");
+        check(cs.accept_from_host(ClipEntry::Kind::Text, "X", 500, true), "genuine new host Text X syncs after echoes drain");
+    }
 
     std::cout << "direct_input_clipboard: all checks passed\n";
     return 0;

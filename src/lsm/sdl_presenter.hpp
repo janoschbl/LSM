@@ -127,11 +127,11 @@ private:
     std::map<uint32_t, Op> pending_windows_, pending_frames_;            // by guest window id
     std::map<SDL_WindowID, uint32_t> by_sdl_;     // SDL window -> guest window id
     std::mutex clip_mu_;
-    std::string last_clip_, last_clip_png_;        // last synced clipboard text / PNG (either direction)
+    ClipboardSync clip_sync_;                      // unified last synced text/PNG + self-echo tracking
     std::condition_variable wl_clip_cv_;
     std::optional<std::pair<std::string, std::string>> wl_clip_pending_;  // {mime, data}
     bool wl_clip_stop_ = false;
-    bool has_wl_copy_ = false;
+    std::atomic<bool> has_wl_copy_{false};
     bool has_wl_paste_ = false;
     std::thread wl_clip_write_t_, wl_clip_watch_t_;
     std::atomic<bool> wl_watch_stop_{false};
@@ -162,6 +162,7 @@ private:
 };
 
 // SDL scancode -> QEMU qcode (physical key). Ctrl acts as Command, like on Windows.
+const char* scancode_to_qcode(SDL_Scancode sc, bool korean_layout);
 const char* scancode_to_qcode(SDL_Scancode sc);
 SDL_SystemCursor cursor_shape_to_sdl(const std::string& shape);
 

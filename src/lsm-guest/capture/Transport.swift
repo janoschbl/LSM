@@ -171,6 +171,7 @@ final class VideoMailbox: @unchecked Sendable {
     func copy(_ line: String) {
         condition.lock()
         clipboard = line
+        clipboardImage = nil
         condition.signal()
         condition.unlock()
     }
@@ -179,6 +180,7 @@ final class VideoMailbox: @unchecked Sendable {
         condition.lock()
         if !ended {
             clipboardImage = png
+            clipboard = nil
             condition.signal()
         }
         condition.unlock()

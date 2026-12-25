@@ -4,8 +4,8 @@ import Darwin
 import Foundation
 
 // Tracks macOS system cursor shape changes with ~5us CGSCurrentCursorSeed() polling
-// (skipped completely while idle-throttled) and classifies NSCursor.currentSystem into
-// the canonical LSM VIDEO 2 cursor names:
+// (paused while input is idle) and classifies NSCursor.currentSystem into
+// the canonical LSM VIDEO 3 cursor names:
 //   arrow | ibeam | pointer | ew | ns | nwse | nesw | crosshair | not-allowed | grab
 @MainActor
 final class CursorTracker {

@@ -131,6 +131,7 @@ final class GuestInput {
         "dot": CGKeyCode(kVK_ANSI_Period),
         "slash": CGKeyCode(kVK_ANSI_Slash),
         "less": CGKeyCode(kVK_ISO_Section),
+        "lang1": CGKeyCode(kVK_JIS_Kana),
         "lang2": CGKeyCode(kVK_JIS_Eisu),
         "kp_divide": CGKeyCode(kVK_ANSI_KeypadDivide),
         "kp_multiply": CGKeyCode(kVK_ANSI_KeypadMultiply),
@@ -306,7 +307,7 @@ final class GuestInput {
 
     func button(scene: WindowScene, wid: CGWindowID, x: Int, y: Int, button: Int, down: Bool) async -> String {
         guard (0...2).contains(button) else { return "NO" }
-        if isSecureInputEnabled { return "SEC" }
+        if down && isSecureInputEnabled { return "SEC" }
         var point = resolvePoint(scene, wid: wid, x: x, y: y)
         if point == nil && down {
             _ = scene.focus(wid)

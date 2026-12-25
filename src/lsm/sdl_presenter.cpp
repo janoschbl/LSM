@@ -50,7 +50,30 @@ SDL_SystemCursor cursor_shape_to_sdl(const std::string& shape) {
     return SDL_SYSTEM_CURSOR_DEFAULT;
 }
 
-const char* scancode_to_qcode(SDL_Scancode sc) {
+static bool layout_has_korean(const std::string& spec) {
+    std::istringstream ss(spec);
+    for (std::string tok; std::getline(ss, tok, ',');) {
+        while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t' || tok.front() == '"')) tok.erase(tok.begin());
+        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t' || tok.back() == '"' || tok.back() == '\r')) tok.pop_back();
+        if (tok == "kr" || tok.rfind("kr(", 0) == 0 || tok.rfind("kr-", 0) == 0) return true;
+    }
+    return false;
+}
+
+static bool host_has_korean_layout() {
+    static const bool cached = [] {
+        if (std::string e = env("KEYBOARD"); !e.empty()) return layout_has_korean(e);
+        if (const char* xkb = std::getenv("XKB_DEFAULT_LAYOUT"); xkb && *xkb) return layout_has_korean(xkb);
+        const std::string conf = read_file("/etc/vconsole.conf");
+        const auto p = conf.find("XKBLAYOUT=");
+        if (p == std::string::npos) return false;
+        const auto nl = conf.find('\n', p);
+        return layout_has_korean(conf.substr(p + 10, nl == std::string::npos ? nl : nl - p - 10));
+    }();
+    return cached;
+}
+
+const char* scancode_to_qcode(SDL_Scancode sc, bool korean_layout) {
     if (sc >= SDL_SCANCODE_A && sc <= SDL_SCANCODE_Z) {
         static const char* L[26] = {"a","b","c","d","e","f","g","h","i","j","k","l","m",
                                     "n","o","p","q","r","s","t","u","v","w","x","y","z"};
@@ -89,7 +112,7 @@ const char* scancode_to_qcode(SDL_Scancode sc) {
         case SDL_SCANCODE_SLASH: return "slash";
         case SDL_SCANCODE_NONUSBACKSLASH: return "less";
         case SDL_SCANCODE_CAPSLOCK: return "caps_lock";
-        case SDL_SCANCODE_LANG1: return "caps_lock";
+        case SDL_SCANCODE_LANG1: return korean_layout ? "caps_lock" : "lang1";
         case SDL_SCANCODE_LANG2: return "lang2";
         case SDL_SCANCODE_INSERT: return "insert";
         case SDL_SCANCODE_HOME: return "home";
@@ -129,6 +152,10 @@ const char* scancode_to_qcode(SDL_Scancode sc) {
         case SDL_SCANCODE_RALT: return "alt_r";
         default: return nullptr;
     }
+}
+
+const char* scancode_to_qcode(SDL_Scancode sc) {
+    return scancode_to_qcode(sc, host_has_korean_layout());
 }
 
 static bool cmd_on_path(const char* name) {
@@ -222,6 +249,9 @@ void SdlPresenter::wl_clipboard_writer() {
             if (wl_clip_stop_) return;
             item = std::move(*wl_clip_pending_);
             wl_clip_pending_.reset();
+            if (!has_wl_copy_.load()) continue;
+            const auto kind = item.first == "image/png" ? ClipEntry::Kind::Png : ClipEntry::Kind::Text;
+            clip_sync_.note_wl_write(kind, item.second, now_ms());
         }
         run_wl_copy(item.second, item.first);
     }
@@ -234,8 +264,10 @@ void SdlPresenter::stop_wl_watcher() {
 }
 
 void SdlPresenter::wl_clipboard_watcher() {
+    bool ever_received = false;
     while (!wl_watch_stop_.load()) {
         Proc p;
+        const int64_t started_ms = now_ms();
         // One base64 line per Wayland clipboard change; works even while LSM is unfocused via
         // zwlr_data_control_v1 / ext-data-control-v1. Entries a password manager marked as secret
         // are left alone here; they still sync once an LSM window has the keyboard focus.
@@ -243,12 +275,13 @@ void SdlPresenter::wl_clipboard_watcher() {
                     R"SH(types=$(wl-paste --list-types 2>/dev/null); case "$types" in *x-kde-passwordManagerHint*) exit 0;; esac; if printf '%s
 ' "$types" | grep -qxE 'text/plain(;charset=utf-8)?'; then printf 'T:'; wl-paste --no-newline --type text/plain 2>/dev/null | head -c 1000001 | base64 -w0; echo; elif printf '%s
 ' "$types" | grep -qx 'image/png'; then printf 'I:'; wl-paste --type image/png 2>/dev/null | head -c 16777217 | base64 -w0; echo; fi)SH"}, p)) {
-            sleep_ms(1000);
-            continue;
+            has_wl_copy_.store(false);
+            return;
         }
         close_in(p);
         wl_watch_pid_.store(p.pid);
         std::string buf;
+        bool unsupported_data_control = false;
         while (!wl_watch_stop_.load()) {
             const int n = read_some(p, buf, 200);
             if (n < 0) break;
@@ -256,19 +289,22 @@ void SdlPresenter::wl_clipboard_watcher() {
             for (size_t nl; (nl = buf.find('\n')) != std::string::npos; buf.erase(0, nl + 1)) {
                 std::string line = buf.substr(0, nl);
                 if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.find("data-control") != std::string::npos ||
+                    line.find("Failed to connect") != std::string::npos) {
+                    unsupported_data_control = true;
+                    continue;
+                }
                 if (line.size() < 3) continue;
                 const bool is_png = line.starts_with("I:");
                 if (!is_png && !line.starts_with("T:")) continue;
+                ever_received = true;
                 std::string payload = b64_decode(line.substr(2));
                 if (is_png) {
                     if (payload.empty() || payload.size() > 16u * 1024u * 1024u) continue;
                     bool changed = false;
                     {
                         std::lock_guard<std::mutex> lk(clip_mu_);
-                        if (payload != last_clip_png_) {
-                            last_clip_png_ = payload;
-                            changed = true;
-                        }
+                        changed = clip_sync_.accept_from_host(ClipEntry::Kind::Png, payload, now_ms(), true);
                     }
                     if (changed && streamer_) streamer_->set_guest_clipboard_png(payload);
                 } else {
@@ -276,18 +312,27 @@ void SdlPresenter::wl_clipboard_watcher() {
                     bool changed = false;
                     {
                         std::lock_guard<std::mutex> lk(clip_mu_);
-                        if (payload != last_clip_) {
-                            last_clip_ = payload;
-                            changed = true;
-                        }
+                        changed = clip_sync_.accept_from_host(ClipEntry::Kind::Text, payload, now_ms(), true);
                     }
                     if (changed && streamer_) streamer_->set_guest_clipboard(payload);
                 }
             }
         }
+        if (buf.find("data-control") != std::string::npos || buf.find("Failed to connect") != std::string::npos)
+            unsupported_data_control = true;
         wl_watch_pid_.store(-1);
         if (p.pid > 0) ::kill(-p.pid, SIGTERM);
         kill_proc(p);
+        if (!wl_watch_stop_.load() && (unsupported_data_control || (!ever_received && now_ms() - started_ms < 1500))) {
+            has_wl_copy_.store(false);
+            {
+                std::lock_guard<std::mutex> lk(clip_mu_);
+                wl_clip_pending_.reset();
+                clip_sync_.clear_wl_echoes();
+            }
+            log_line("clipboard", "Wayland data-control protocol unavailable; falling back to SDL clipboard");
+            return;
+        }
         if (!wl_watch_stop_.load()) sleep_ms(500);
     }
 }
@@ -306,9 +351,10 @@ bool SdlPresenter::init(std::string& err) {
     const char* drv = SDL_GetCurrentVideoDriver();
     const bool wayland = (drv && std::strcmp(drv, "wayland") == 0) || std::getenv("WAYLAND_DISPLAY");
     if (wayland && background_clipboard_) {
-        has_wl_copy_ = cmd_on_path("wl-copy");
         has_wl_paste_ = cmd_on_path("wl-paste");
-        if (has_wl_copy_) wl_clip_write_t_ = std::thread(&SdlPresenter::wl_clipboard_writer, this);
+        const bool can_wl = has_wl_paste_ && cmd_on_path("wl-copy");
+        has_wl_copy_.store(can_wl);
+        if (can_wl) wl_clip_write_t_ = std::thread(&SdlPresenter::wl_clipboard_writer, this);
     }
     if (tiling_ && std::getenv("HYPRLAND_INSTANCE_SIGNATURE")) {
         tile_rules();
@@ -420,20 +466,21 @@ void SdlPresenter::apply(Op& op) {
             }
             break;
         case Op::Clip: {
+            const bool use_wl = has_wl_copy_.load();
             {
                 std::lock_guard<std::mutex> lk(clip_mu_);
-                last_clip_ = op.text;
-                if (has_wl_copy_) wl_clip_pending_ = {"text/plain;charset=utf-8", op.text};
+                clip_sync_.set_from_guest(ClipEntry::Kind::Text, op.text, now_ms(), true);
+                if (use_wl) wl_clip_pending_ = {"text/plain;charset=utf-8", op.text};
             }
-            if (has_wl_copy_) wl_clip_cv_.notify_one();
+            if (use_wl) wl_clip_cv_.notify_one();
             else SDL_SetClipboardText(op.text.c_str());
             break;
         }
         case Op::ClipPng: {
-            if (!has_wl_copy_ || op.text.empty()) break;
+            if (!has_wl_copy_.load() || op.text.empty()) break;
             {
                 std::lock_guard<std::mutex> lk(clip_mu_);
-                last_clip_png_ = op.text;
+                clip_sync_.set_from_guest(ClipEntry::Kind::Png, op.text, now_ms(), false);
                 wl_clip_pending_ = {"image/png", op.text};
             }
             wl_clip_cv_.notify_one();
@@ -1285,11 +1332,9 @@ void SdlPresenter::handle(const SDL_Event& e) {
                     bool changed = false;
                     {
                         std::lock_guard<std::mutex> lk(clip_mu_);
-                        if (s != last_clip_) {
-                            // Not connected: it isn't sent, so offer it again at the next focus.
-                            if (streamer_->watching()) last_clip_ = s;
-                            changed = true;
-                        }
+                        // Not connected: it isn't sent, so offer it again at the next focus.
+                        changed = clip_sync_.accept_from_host(ClipEntry::Kind::Text, s, now_ms(), false,
+                                                              streamer_->watching());
                     }
                     if (changed) streamer_->set_guest_clipboard(s);
                 }

@@ -64,7 +64,12 @@ bool parse_clipboard_image_header(const std::string& line, size_t& size_out) {
 
 bool should_use_guest_key(const std::string& qcode, bool guest_events_supported, int protocol) {
     // Skip caps_lock so native QMP USB HID handles Caps Lock hold-time / input-source switch.
-    return guest_events_supported && protocol >= 2 && !qcode.empty() && qcode != "caps_lock";
+    return guest_events_supported && protocol >= 3 && !qcode.empty() && qcode != "caps_lock";
+}
+
+int next_protocol_version(int current, const std::string& reply) {
+    if (current > 1 && reply == "L") return current - 1;
+    return 0;
 }
 
 GuestReplyAction classify_guest_key_reply(const std::string& reply) {
@@ -96,8 +101,10 @@ void Streamer::capture_status(const std::string& message, bool rejected) {
 
 void Streamer::independent_watch() {
     capture_status("connecting to LSMCapture in macOS");
-    // LSM_PROTOCOL=1 behaves like LSM before protocol 2 (for comparisons).
-    const int newest = env("PROTOCOL") == "1" ? 1 : 2;
+    // LSM_PROTOCOL=1 or 2 lets comparisons/debugging pin an older protocol version.
+    int newest = 3;
+    if (const auto p = env("PROTOCOL"); p == "1") newest = 1;
+    else if (p == "2") newest = 2;
     int version = newest;
     while (running()) {
         CaptureConnection video;
@@ -105,9 +112,9 @@ void Streamer::independent_watch() {
         bool rejected = false;
         if (video.connect(ssh_port_, true, version, running_, line) && line == "H 1") {
             protocol_.store(version);
-            guest_events_supported_.store(version >= 2 && env("GUEST_EVENTS") != "0");
+            guest_events_supported_.store(version >= 3 && env("GUEST_EVENTS") != "0");
             watching_.store(true);
-            capture_status(std::string(version >= 2 ? "independent window capture connected" :
+            capture_status(std::string(version >= 3 ? "independent window capture connected" :
                                                       "independent window capture connected (older LSMCapture: run lsm capture-setup)") +
                            (video.over_vsock() ? " over vsock" : " over SSH"));
             after_connect();
@@ -131,8 +138,9 @@ void Streamer::independent_watch() {
                     auto clip = b64_decode(line.substr(2));
                     {
                         std::lock_guard lock(clip_mu_);
-                        if (clip == last_clip_) continue;
-                        last_clip_ = clip;
+                        ClipEntry next{ClipEntry::Kind::Text, clip};
+                        if (next == last_clip_) continue;
+                        last_clip_ = std::move(next);
                     }
                     out_.guest_clipboard(clip);
                 } else if (line.starts_with("CI ")) {
@@ -145,8 +153,9 @@ void Streamer::independent_watch() {
                     }
                     {
                         std::lock_guard lock(clip_mu_);
-                        if (png == last_clip_png_) continue;
-                        last_clip_png_ = png;
+                        ClipEntry next{ClipEntry::Kind::Png, png};
+                        if (next == last_clip_) continue;
+                        last_clip_ = std::move(next);
                     }
                     out_.guest_clipboard_png(png);
                 } else if (line.starts_with("D ")) {
@@ -215,9 +224,9 @@ void Streamer::independent_watch() {
             error = line.substr(2);
             // The previous session's writer may still be shutting down after disconnect.
             rejected = error != "another capture session is connected";
-        } else if (version == 2 && line == "L" && running()) {
-            // The SSH relay connected, but the helper closed it without a greeting.
-            version = 1;
+        } else if (const int fallback = next_protocol_version(version, line); fallback > 0 && running()) {
+            // The SSH relay connected, but the helper closed it without a greeting (3 -> 2 -> 1).
+            version = fallback;
             continue;
         }
         version = newest;
@@ -349,7 +358,7 @@ void Streamer::independent_input() {
             drop_relay();
             return false;
         }
-        if (protocol_.load() >= 2 && env("GUEST_EVENTS") != "0") {
+        if (protocol_.load() >= 3 && env("GUEST_EVENTS") != "0") {
             std::string probe;
             if (!relay->send("evrel") || !relay->line(probe, running_, 750, 128)) {
                 drop_relay();
@@ -539,17 +548,17 @@ void Streamer::independent_input() {
                 }
                 guest_buttons.erase(event.button);
                 if (!buttons.contains(event.button)) continue;
-            } else if (event.down && guest_events_supported_.load() && protocol_.load() >= 2) {
+            } else if (event.down && guest_events_supported_.load() && protocol_.load() >= 3) {
                 const std::string reply = request(format_guest_button(event.wid, event.x, event.y, event.button, true));
                 if (classify_guest_pointer_reply(reply) != GuestReplyAction::FallbackQmp) {
                     guest_buttons.insert(event.button);
                     continue;
                 }
             }
-        } else if (event.kind == Input::Wheel && guest_events_supported_.load() && protocol_.load() >= 2) {
+        } else if (event.kind == Input::Wheel && guest_events_supported_.load() && protocol_.load() >= 3) {
             const std::string reply = request(format_guest_scroll(event.wid, event.x, event.y, event.dx_px, event.dy_px));
             if (classify_guest_pointer_reply(reply) != GuestReplyAction::FallbackQmp) continue;
-        } else if (event.kind == Input::Move && guest_events_supported_.load() && protocol_.load() >= 2) {
+        } else if (event.kind == Input::Move && guest_events_supported_.load() && protocol_.load() >= 3) {
             const bool active = keyboard_target(event.wid) || !guest_buttons.empty() ||
                                 !buttons.empty() || (now_ms() - last_focus_ms < 500);
             if (!active) continue;

@@ -68,6 +68,70 @@ inline std::vector<GuestWindow::Button> parse_buttons(const std::string& field) 
 // A changed region of a window's frame, in pixels.
 struct PixelRect { int x = 0, y = 0, w = 0, h = 0; };
 
+struct ClipEntry {
+    enum class Kind { None, Text, Png };
+    Kind kind = Kind::None;
+    std::string data;
+    bool operator==(const ClipEntry&) const = default;
+};
+
+// Tracks the single last-synced clipboard entry (text or PNG) and pending self-echoes so
+// Text A -> PNG B -> Text A syncs cleanly in both directions without bouncing late echoes.
+class ClipboardSync {
+public:
+    void set_from_guest(ClipEntry::Kind kind, const std::string& data, int64_t now_ms_val, bool track_sdl_echo) {
+        ClipEntry next{kind, data};
+        last_ = next;
+        if (track_sdl_echo && kind == ClipEntry::Kind::Text) push_echo(sdl_echoes_, next, now_ms_val);
+    }
+
+    void note_wl_write(ClipEntry::Kind kind, const std::string& data, int64_t now_ms_val) {
+        push_echo(wl_echoes_, ClipEntry{kind, data}, now_ms_val);
+    }
+
+    bool accept_from_host(ClipEntry::Kind kind, const std::string& data, int64_t now_ms_val,
+                          bool from_wl_watcher, bool remember = true) {
+        ClipEntry next{kind, data};
+        auto& echoes = from_wl_watcher ? wl_echoes_ : sdl_echoes_;
+        if (consume_echo(echoes, next, now_ms_val)) return false;
+        if (next == last_) return false;
+        if (remember) last_ = std::move(next);
+        return true;
+    }
+
+    void clear_wl_echoes() { wl_echoes_.clear(); }
+
+private:
+    struct Echo { ClipEntry entry; int64_t at_ms = 0; };
+    static constexpr int64_t kEchoTtlMs = 2000;
+    static constexpr size_t kMaxEchoes = 8;
+
+    static void prune(std::deque<Echo>& q, int64_t now_ms_val) {
+        while (!q.empty() && now_ms_val - q.front().at_ms > kEchoTtlMs) q.pop_front();
+    }
+
+    static void push_echo(std::deque<Echo>& q, const ClipEntry& e, int64_t now_ms_val) {
+        prune(q, now_ms_val);
+        if (q.size() >= kMaxEchoes) q.pop_front();
+        q.push_back({e, now_ms_val});
+    }
+
+    static bool consume_echo(std::deque<Echo>& q, const ClipEntry& e, int64_t now_ms_val) {
+        prune(q, now_ms_val);
+        for (auto it = q.begin(); it != q.end(); ++it) {
+            if (it->entry == e) {
+                q.erase(q.begin(), std::next(it));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    ClipEntry last_;
+    std::deque<Echo> wl_echoes_;
+    std::deque<Echo> sdl_echoes_;
+};
+
 // Where windows end up. Called from the streamer's threads; implementations must be thread-safe.
 class Presenter {
 public:
@@ -124,7 +188,7 @@ public:
     bool launch_app(const std::string& bundle_or_path, std::string& err);
     void set_guest_clipboard(const std::string& text);
     void set_guest_clipboard_png(const std::string& png);
-    bool guest_events_active() const { return mode_ == CaptureMode::Independent && protocol_.load() >= 2 && guest_events_supported_.load(); }
+    bool guest_events_active() const { return mode_ == CaptureMode::Independent && protocol_.load() >= 3 && guest_events_supported_.load(); }
     // Runs a command in the runtime (as wsm) over a fresh SSH connection.
     int guest_exec(const std::string& command, std::string* out = nullptr, int64_t timeout_ms = 60000) const;
     // Fast path: the persistent shell session.
@@ -237,7 +301,7 @@ private:
     std::mutex clip_mu_;
     std::condition_variable clip_cv_;
     struct PendingClip { bool is_png = false; std::string data; };
-    std::string last_clip_, last_clip_png_;
+    ClipEntry last_clip_;
     std::optional<PendingClip> pending_clip_;
     std::atomic<int> clip_pid_{-1};
     std::atomic<int> watch_pid_{-1};
@@ -268,5 +332,6 @@ bool should_use_guest_key(const std::string& qcode, bool guest_events_supported,
 GuestReplyAction classify_guest_key_reply(const std::string& reply);
 GuestReplyAction classify_guest_pointer_reply(const std::string& reply);
 bool parse_clipboard_image_header(const std::string& line, size_t& size_out);
+int next_protocol_version(int current, const std::string& reply);
 
 } // namespace lsm::lnx
