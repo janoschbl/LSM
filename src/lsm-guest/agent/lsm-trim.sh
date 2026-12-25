@@ -7,7 +7,7 @@
 # Kept on purpose, because apps rely on them: accountsd, cloudd (CloudKit), contactsd, quicklook,
 # talagent (window restoration), usernoted, coreaudiod, networking, mobileassetd (fonts),
 # keychain/security, WindowServer/Dock/Finder (the session), wallpaper (LSM's backdrop).
-VERSION=8
+VERSION=9
 STAMP=/Library/LSM/trim-version
 OLD_STAMP=/Library/WSM/trim-version
 U=$(id -u)
@@ -51,7 +51,6 @@ user_jobs=(
   com.apple.AddressBook.SourceSync com.apple.AddressBook.abd com.apple.AddressBook.AssistantService
   com.apple.metrickitd com.apple.diagnosticextensionsd com.apple.ReportCrash com.apple.spindump_agent
   com.apple.accessibility.heard com.apple.wifi.WiFiAgent com.apple.remindd com.apple.SafariBookmarksSyncAgent
-  com.apple.weatherd com.apple.tipsd com.apple.helpd
 )
 system_jobs=(
   com.apple.analyticsd com.apple.audioanalyticsd com.apple.ecosystemanalyticsd com.apple.wifianalyticsd
@@ -70,37 +69,9 @@ system_jobs=(
 # runtimes trimmed before v8, which had them off.
 store_user=(com.apple.appstoreagent com.apple.appstorecomponentsd com.apple.commerce com.apple.amsaccountsd
             com.apple.amsengagementd com.apple.identityservicesd com.apple.followupd com.apple.FollowUpUI)
-for j in $store_user; do launchctl enable gui/$U/$j 2>/dev/null; sudo launchctl enable user/$U/$j 2>/dev/null; done
-sudo launchctl enable system/com.apple.appstored 2>/dev/null
+for j in $store_user; do launchctl enable gui/$U/$j 2>/dev/null; done
+for j in $user_jobs; do launchctl disable gui/$U/$j 2>/dev/null; done
 
-ok=0; refused=()
-for j in $user_jobs; do
-  launchctl disable gui/$U/$j 2>/dev/null; sudo launchctl disable user/$U/$j 2>/dev/null
-  sudo launchctl bootout gui/$U/$j 2>/dev/null; sudo launchctl bootout user/$U/$j 2>/dev/null
-  ok=$((ok + 1))
-done
-for j in $system_jobs; do
-  if sudo launchctl disable system/$j 2>/dev/null; then ok=$((ok + 1)); else refused+=$j; fi
-  sudo launchctl bootout system/$j 2>/dev/null
-done
-
-# Spotlight: stop indexing every volume (mds stays for apps that query metadata).
-sudo mdutil -a -i off >/dev/null 2>&1
-# No automatic installs, no Time Machine prompts. Tahoe's per-user Setup Assistant asks "Update Mac
-# Automatically" at every login while downloads are off, so record the answer "Only Download
-# Automatically" (downloads on, installs off) and skip its screens through managed preferences.
-sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticCheckEnabled -bool true
-sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticDownload -bool true
-sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates -bool false
-sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate ConfigDataInstall -bool false
-sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate CriticalUpdateInstall -bool false
-sudo mkdir -p "/Library/Managed Preferences"
-sudo defaults write "/Library/Managed Preferences/com.apple.SetupAssistant.managed" SkipSetupItems -array \
-  Accessibility Appearance AppleID AppStore Biometric Diagnostics FileVault iCloudDiagnostics iCloudStorage \
-  Intelligence Location Privacy ScreenTime Siri SoftwareUpdate TermsOfAddress TOS TrueTone UnlockWithWatch Wallpaper Welcome
-sudo chmod 644 "/Library/Managed Preferences/com.apple.SetupAssistant.managed.plist"
-sudo defaults write /Library/Preferences/com.apple.commerce AutoUpdate -bool false
-sudo defaults write /Library/Preferences/com.apple.TimeMachine DoNotOfferNewDisksForBackup -bool true 2>/dev/null
 # Interface work nobody sees: no animations, no transparency, no sleep of the display.
 defaults write NSGlobalDomain NSAutomaticWindowAnimationsEnabled -bool false
 defaults write NSGlobalDomain NSWindowResizeTime -float 0.001
@@ -109,10 +80,6 @@ defaults write com.apple.universalaccess reduceTransparency -bool true 2>/dev/nu
 defaults write com.apple.dock autohide -bool true
 defaults write com.apple.dock launchanim -bool false
 defaults write com.apple.dock mineffect -string scale
-sudo pmset -a displaysleep 0 sleep 0 disksleep 0 powernap 0 >/dev/null 2>&1
-# No startup chime when the runtime boots (OpenCore and macOS both honour StartupMute); app
-# sound is unaffected.
-sudo nvram StartupMute=%01 2>/dev/null
 
 # Nothing of macOS's own desktop may show up inside an app's window on Linux (LSM crops each
 # window out of the runtime's screen): no desktop widgets, no "click wallpaper to reveal
@@ -135,12 +102,77 @@ defaults write com.apple.loginwindow TALLogoutSavesState -bool false
 defaults write com.apple.loginwindow LoginwindowLaunchesRelaunchApps -bool false
 find ~/Library/Preferences/ByHost -name "com.apple.loginwindow.*.plist" -delete 2>/dev/null
 pkill -x Tips 2>/dev/null
-killall Dock Finder NotificationCenter WindowManager tipsd chronod 2>/dev/null
 
-# Make the override database reach the disk before anything can power the runtime off.
+# Batch every privileged launchctl, mdutil, defaults, pmset, and nvram call into a single sudo
+# invocation instead of spawning sudo ~260 times (~30 s -> ~11 s on Tahoe).
+sudo_stats=$(sudo /bin/zsh -s -- "$U" "$VERSION" "$STAMP" \
+  "${(j: :)store_user}" "${(j: :)user_jobs}" "${(j: :)system_jobs}" <<'ROOT'
+U="$1"; VERSION="$2"; STAMP="$3"
+store_user=(${=4}); user_jobs=(${=5}); system_jobs=(${=6})
+
+for j in $store_user; do launchctl enable user/$U/$j 2>/dev/null; done
+launchctl enable system/com.apple.appstored 2>/dev/null
+
+ok=0; refused=()
+for j in $user_jobs; do
+  launchctl disable user/$U/$j 2>/dev/null
+  launchctl bootout gui/$U/$j 2>/dev/null; launchctl bootout user/$U/$j 2>/dev/null
+  ok=$((ok + 1))
+done
+for j in $system_jobs; do
+  if launchctl disable system/$j 2>/dev/null; then ok=$((ok + 1)); else refused+=$j; fi
+  launchctl bootout system/$j 2>/dev/null
+done
+
+# Spotlight: stop indexing every volume (mds stays for apps that query metadata).
+mdutil -a -i off >/dev/null 2>&1
+# No automatic installs, no Time Machine prompts. Tahoe's per-user Setup Assistant asks "Update Mac
+# Automatically" at every login while downloads are off, so record the answer "Only Download
+# Automatically" (downloads on, installs off) and skip its screens through managed preferences.
+defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticCheckEnabled -bool true
+defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticDownload -bool true
+defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates -bool false
+defaults write /Library/Preferences/com.apple.SoftwareUpdate ConfigDataInstall -bool false
+defaults write /Library/Preferences/com.apple.SoftwareUpdate CriticalUpdateInstall -bool false
+# Modern macOS cfprefsd ignores `defaults write` into /Library/Managed Preferences (exiting 0
+# without creating the plist), so write the XML plist directly.
+mkdir -p "/Library/Managed Preferences"
+cat > "/Library/Managed Preferences/com.apple.SetupAssistant.managed.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>SkipSetupItems</key>
+  <array>
+    <string>Accessibility</string><string>Appearance</string><string>AppleID</string>
+    <string>AppStore</string><string>Biometric</string><string>Diagnostics</string>
+    <string>FileVault</string><string>iCloudDiagnostics</string><string>iCloudStorage</string>
+    <string>Intelligence</string><string>Location</string><string>Privacy</string>
+    <string>ScreenTime</string><string>Siri</string><string>SoftwareUpdate</string>
+    <string>TermsOfAddress</string><string>TOS</string><string>TrueTone</string>
+    <string>UnlockWithWatch</string><string>Wallpaper</string><string>Welcome</string>
+  </array>
+</dict>
+</plist>
+PLIST
+chmod 644 "/Library/Managed Preferences/com.apple.SetupAssistant.managed.plist"
+defaults write /Library/Preferences/com.apple.commerce AutoUpdate -bool false
+defaults write /Library/Preferences/com.apple.TimeMachine DoNotOfferNewDisksForBackup -bool true 2>/dev/null
+pmset -a displaysleep 0 sleep 0 disksleep 0 powernap 0 >/dev/null 2>&1
+# No startup chime when the runtime boots (OpenCore and macOS both honour StartupMute); app
+# sound is unaffected.
+nvram StartupMute=%01 2>/dev/null
+# Make the override database reach the disk before stamping or powering the runtime off.
 sync; sleep 1; sync
+mkdir -p /Library/LSM && echo "$VERSION" > "$STAMP" && sync
+printf '%s\t%s\n' "$ok" "${refused[*]}"
+ROOT
+)
+ok="${sudo_stats%%$'\t'*}"
+refused_str="${sudo_stats#*$'\t'}"
+
+killall Dock Finder NotificationCenter WindowManager tipsd chronod 2>/dev/null
 on=$(launchctl print-disabled gui/$U 2>/dev/null | grep -c '=> disabled')
-sudo mkdir -p /Library/LSM && echo $VERSION | sudo tee $STAMP >/dev/null && sync
 echo "trim: v$VERSION applied ($ok jobs off, $on disabled in the session)"
-(( ${#refused} )) && echo "trim: SIP kept: ${refused[*]}"
+[[ -n "$refused_str" ]] && echo "trim: SIP kept: $refused_str"
 exit 0
