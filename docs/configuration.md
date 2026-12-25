@@ -33,9 +33,10 @@ Set these variables in the terminal where you run `lsm run`.
 | `LSM_KEEP_RESOLUTION=1` | Keeps a running VM at its current resolution. By default, LSM may restart the VM when the resolution has to change. |
 | `LSM_KEYBOARD=de` | Sets the macOS keyboard layout. Otherwise LSM reads `XKBLAYOUT` from `/etc/vconsole.conf`. |
 | `LSM_TILE_DEBUG=1` | Logs every window drag that tiling makes in macOS. |
-| `LSM_CAPTURE_FPS=60` | Overrides the independent capture helper's adaptive frame rate (`1`–`120` fps). |
 | `LSM_SKIP_SPACE_CHECK=1` | Lets setup start when the free-space check fails. |
 | `LSM_ROOT=/path` | Stores LSM's runtime state here instead of under `$XDG_DATA_HOME/lsm`, which is usually `~/.local/share/lsm`. |
+
+LSMCapture reads `LSM_CAPTURE_FPS` (`1` to `120`) inside macOS, so setting it on Linux has no effect. It replaces the adaptive frame rate of independent capture with a fixed one, also while idle. Run `launchctl setenv LSM_CAPTURE_FPS 60` in Terminal in macOS, then quit LSMCapture. LSM starts it again when it reconnects.
 
 ## Coming from the WSM Linux port
 
