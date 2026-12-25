@@ -10,19 +10,31 @@ stage="$PWD/LSMCapture.app"
 # keeps the permissions. Its keychain has a fixed password, so SSH sessions can unlock it.
 keychain="$HOME/Library/Keychains/lsm-signing.keychain-db"
 name="LSM Capture Signing"
+tmp=""
+partial_keychain=""
+cleanup() {
+    [ -n "$tmp" ] && rm -rf "$tmp"
+    [ -n "$partial_keychain" ] && rm -f "$partial_keychain"
+}
+trap cleanup EXIT
 
 if [ "$identity" = "-" ]; then
     if [ ! -f "$keychain" ]; then
         tmp=$(mktemp -d)
+        chmod 700 "$tmp"
         openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tmp/k.pem" -out "$tmp/c.pem" -days 7300 \
             -subj "/CN=$name" -addext "extendedKeyUsage=critical,codeSigning" \
             -addext "keyUsage=critical,digitalSignature" -addext "basicConstraints=critical,CA:false" 2>/dev/null
         openssl pkcs12 -export -inkey "$tmp/k.pem" -in "$tmp/c.pem" -out "$tmp/id.p12" -passout pass:lsm
+        mkdir -p "$(dirname "$keychain")"
+        partial_keychain="$keychain"
         security create-keychain -p lsm "$keychain"
         security set-keychain-settings "$keychain"
         security import "$tmp/id.p12" -k "$keychain" -P lsm -T /usr/bin/codesign >/dev/null
         security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k lsm "$keychain" >/dev/null
+        partial_keychain=""
         rm -rf "$tmp"
+        tmp=""
     fi
     security unlock-keychain -p lsm "$keychain"
     # codesign looks up identities in the search list only.
