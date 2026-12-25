@@ -149,8 +149,8 @@ std::string lsm_root() {
 
 std::string reims_ctl_bin() {
     if (const char* r = std::getenv("REIMS_CTL"); r && *r) return r;
-    std::string c = home() + "/.cargo/bin/reims-ctl";
-    if (fs::exists(c)) return c;
+    for (const std::string& c : {home() + "/.local/bin/reims-ctl", home() + "/.cargo/bin/reims-ctl"})
+        if (fs::exists(c)) return c;
     return "reims-ctl";
 }
 
