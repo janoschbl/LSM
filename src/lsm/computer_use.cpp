@@ -120,13 +120,13 @@ std::string format_qmp_error(const std::string& fallback, const std::string& det
 
 bool ensure_awake_for_qmp(const std::string& sock, std::string& err) {
     // Notify any active session first so it both resumes a paused VM and resets its idle timer.
+    // Remember a non-ok reply rather than failing immediately: an older session that doesn't know
+    // "wake" (v0.1.0-alpha.18 and earlier) or closes without replying must not block commands when
+    // the VM is already running.
     std::string reply;
-    if (session_request("wake", reply, 3000)) {
-        if (reply != "ok") {
-            err = reply.empty() ? "The paused runtime could not be resumed" : reply;
-            return false;
-        }
-    }
+    std::string session_err;
+    if (session_request("wake", reply, 3000) && reply != "ok" && reply != "error unknown request")
+        session_err = reply.empty() ? "The paused runtime could not be resumed" : reply;
     reply.clear();
     std::string qmp_err;
     if (!QmpClient(sock).execute(R"({"execute":"query-status"})", reply, 1500, &qmp_err)) {
@@ -134,6 +134,10 @@ bool ensure_awake_for_qmp(const std::string& sock, std::string& err) {
         return false;
     }
     if (qmp_status_is_paused(reply)) {
+        if (!session_err.empty()) {
+            err = session_err;
+            return false;
+        }
         reply.clear();
         if (!QmpClient(sock).execute(R"({"execute":"cont"})", reply, 3000, &qmp_err)) {
             err = qmp_err.empty() ? "The paused runtime could not be resumed" : qmp_err;

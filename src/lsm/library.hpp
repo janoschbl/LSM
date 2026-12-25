@@ -41,7 +41,7 @@ bool runtime_paused(const std::string& vm = {});
 // Wakes a paused VM via the running session ("wake") or QMP "cont". Returns true if already awake or resumed.
 bool wake_runtime(const std::string& vm = {}, std::string* err = nullptr);
 
-// Directory holding flock-backed awake-hold lock files ($XDG_RUNTIME_DIR/lsm/awake-holds).
+// Directory holding flock-backed awake-hold lock files ($LSM_ROOT/awake-holds).
 std::string awake_holds_dir();
 // Counts active flock-held awake locks (reaping any stale unlocked files from dead processes).
 int count_awake_holds();

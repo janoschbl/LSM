@@ -363,36 +363,57 @@ void test_computer_use_wakes_paused(const std::string& qmp_sock) {
     }
 
     // Even when the VM is already running, an active session must receive "wake" so its idle
-    // pause countdown resets on every computer-use command.
-    const std::string sock = session_socket();
-    fs::remove(sock);
-    int srv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    check(srv >= 0, "mock session socket created");
-    sockaddr_un a{};
-    a.sun_family = AF_UNIX;
-    std::strncpy(a.sun_path, sock.c_str(), sizeof(a.sun_path) - 1);
-    check(bind(srv, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0 && listen(srv, 4) == 0,
-          "mock session bind/listen");
-    std::atomic<int> wake_requests{0};
-    std::thread srv_th([&] {
-        for (int c; (c = accept(srv, nullptr, nullptr)) >= 0; close(c)) {
-            char buf[256]{};
-            ssize_t n = read(c, buf, sizeof(buf) - 1);
-            if (n > 0 && std::string(buf, static_cast<size_t>(n)).rfind("wake", 0) == 0) {
-                ++wake_requests;
-                (void)!write(c, "ok\n", 3);
-            } else {
-                (void)!write(c, "error unexpected\n", 17);
-            }
+    // pause countdown resets on every computer-use command; and an older or broken session
+    // replying non-ok must not block commands while QMP reports the VM is running.
+    auto run_with_mock_session = [&](const std::string& session_reply, const std::string& vm_status,
+                                     int& wake_seen) {
+        {
+            std::lock_guard<std::mutex> lk(qemu.mu);
+            qemu.status = vm_status;
+            qemu.cmds.clear();
         }
-    });
-    const int rc2 = computer_use_command("key", {"ret"});
-    shutdown(srv, SHUT_RDWR);
-    srv_th.join();
-    close(srv);
-    fs::remove(sock);
-    check(rc2 == 0, "lsm key succeeds when active session acknowledges wake");
-    check(wake_requests.load() == 1, "lsm key sent wake to active session even while VM was running");
+        const std::string sock = session_socket();
+        fs::remove(sock);
+        int srv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        check(srv >= 0, "mock session socket created");
+        sockaddr_un a{};
+        a.sun_family = AF_UNIX;
+        std::strncpy(a.sun_path, sock.c_str(), sizeof(a.sun_path) - 1);
+        check(bind(srv, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0 && listen(srv, 4) == 0,
+              "mock session bind/listen");
+        std::atomic<int> count{0};
+        std::thread srv_th([&] {
+            for (int c; (c = accept(srv, nullptr, nullptr)) >= 0; close(c)) {
+                char buf[256]{};
+                ssize_t n = read(c, buf, sizeof(buf) - 1);
+                if (n > 0 && std::string(buf, static_cast<size_t>(n)).rfind("wake", 0) == 0)
+                    ++count;
+                if (!session_reply.empty())
+                    (void)!write(c, session_reply.data(), session_reply.size());
+            }
+        });
+        const int rc_call = computer_use_command("key", {"ret"});
+        shutdown(srv, SHUT_RDWR);
+        srv_th.join();
+        close(srv);
+        fs::remove(sock);
+        wake_seen = count.load();
+        return rc_call;
+    };
+
+    int wake_seen = 0;
+    check(run_with_mock_session("ok\n", "running", wake_seen) == 0,
+          "lsm key succeeds when active session acknowledges wake");
+    check(wake_seen == 1, "lsm key sent wake to active session even while VM was running");
+
+    check(run_with_mock_session("error unknown request\n", "running", wake_seen) == 0,
+          "lsm key still succeeds when older session replies error unknown request on running VM");
+    check(run_with_mock_session("", "running", wake_seen) == 0,
+          "lsm key still succeeds when session closes without replying on running VM");
+    check(run_with_mock_session("error could not resume macOS\n", "paused", wake_seen) != 0,
+          "lsm key fails when session wake fails and VM is still paused");
+    check(run_with_mock_session("error unknown request\n", "paused", wake_seen) == 0,
+          "lsm key falls back to QMP cont when older session replies error unknown request on paused VM");
 }
 
 void write_executable(const fs::path& p, const std::string& content) {

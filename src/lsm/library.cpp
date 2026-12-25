@@ -270,7 +270,8 @@ int count_awake_holds() {
         const std::string name = entry.path().filename().string();
         if (!name.starts_with("hold-") || !name.ends_with(".lock")) continue;
         const std::string path = entry.path().string();
-        int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        // O_RDWR avoids EBADF from flock(LOCK_EX) on NFS mounts where a writable fd is required.
+        int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
         if (fd < 0) continue;
         if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
             // Unlocked hold-* file belongs to a terminated process; reap it safely.
