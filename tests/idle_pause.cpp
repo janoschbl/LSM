@@ -248,6 +248,28 @@ void test_awake_hold_files() {
     int st = 0;
     waitpid(pid, &st, 0);
     check(count_awake_holds() == 0, "SIGKILLed child hold is released and reaped");
+
+    // A child with a different or unset XDG_RUNTIME_DIR must still coordinate via lsm_root().
+    check(pipe(pipefd) == 0, "pipe for cross-XDG_RUNTIME_DIR hold test");
+    pid_t xdg_pid = fork();
+    check(xdg_pid >= 0, "fork for cross-XDG_RUNTIME_DIR hold test");
+    if (xdg_pid == 0) {
+        close(pipefd[0]);
+        unsetenv("XDG_RUNTIME_DIR");
+        AwakeHold child_hold;
+        char c = child_hold.active() ? '1' : '0';
+        (void)!write(pipefd[1], &c, 1);
+        close(pipefd[1]);
+        for (;;) pause();
+    }
+    close(pipefd[1]);
+    ready = 0;
+    check(read(pipefd[0], &ready, 1) == 1 && ready == '1', "child without XDG_RUNTIME_DIR acquired AwakeHold");
+    close(pipefd[0]);
+    check(count_awake_holds() == 1, "parent sees AwakeHold from process without XDG_RUNTIME_DIR");
+    kill(xdg_pid, SIGKILL);
+    waitpid(xdg_pid, &st, 0);
+    check(count_awake_holds() == 0, "cross-XDG_RUNTIME_DIR child hold released after exit");
 }
 
 void test_streamer_pause_and_serialization(const std::string& qmp_sock) {
@@ -333,10 +355,44 @@ void test_computer_use_wakes_paused(const std::string& qmp_sock) {
     StreamCapture cap;
     const int rc = computer_use_command("key", {"ret"});
     check(rc == 0, "lsm key succeeds on paused VM by waking it first");
-    std::lock_guard<std::mutex> lk(qemu.mu);
-    check(qemu.status == "running", "lsm key left VM running");
-    check(qemu.cmds.size() >= 2 && qemu.cmds[0] == "cont" && qemu.cmds[1] == "input",
-          "lsm key sent QMP cont before input-send-event");
+    {
+        std::lock_guard<std::mutex> lk(qemu.mu);
+        check(qemu.status == "running", "lsm key left VM running");
+        check(qemu.cmds.size() >= 2 && qemu.cmds[0] == "cont" && qemu.cmds[1] == "input",
+              "lsm key sent QMP cont before input-send-event");
+    }
+
+    // Even when the VM is already running, an active session must receive "wake" so its idle
+    // pause countdown resets on every computer-use command.
+    const std::string sock = session_socket();
+    fs::remove(sock);
+    int srv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    check(srv >= 0, "mock session socket created");
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    std::strncpy(a.sun_path, sock.c_str(), sizeof(a.sun_path) - 1);
+    check(bind(srv, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0 && listen(srv, 4) == 0,
+          "mock session bind/listen");
+    std::atomic<int> wake_requests{0};
+    std::thread srv_th([&] {
+        for (int c; (c = accept(srv, nullptr, nullptr)) >= 0; close(c)) {
+            char buf[256]{};
+            ssize_t n = read(c, buf, sizeof(buf) - 1);
+            if (n > 0 && std::string(buf, static_cast<size_t>(n)).rfind("wake", 0) == 0) {
+                ++wake_requests;
+                (void)!write(c, "ok\n", 3);
+            } else {
+                (void)!write(c, "error unexpected\n", 17);
+            }
+        }
+    });
+    const int rc2 = computer_use_command("key", {"ret"});
+    shutdown(srv, SHUT_RDWR);
+    srv_th.join();
+    close(srv);
+    fs::remove(sock);
+    check(rc2 == 0, "lsm key succeeds when active session acknowledges wake");
+    check(wake_requests.load() == 1, "lsm key sent wake to active session even while VM was running");
 }
 
 void write_executable(const fs::path& p, const std::string& content) {

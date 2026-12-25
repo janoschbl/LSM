@@ -200,7 +200,9 @@ bool wake_runtime(const std::string& vm, std::string* err) {
 }
 
 std::string awake_holds_dir() {
-    return runtime_dir() + "/awake-holds";
+    // Store alongside lsm.sock under lsm_root() so CLI calls without XDG_RUNTIME_DIR
+    // (cron, SSH, systemd services) coordinate with an active desktop session.
+    return lsm_root() + "/awake-holds";
 }
 
 namespace {
