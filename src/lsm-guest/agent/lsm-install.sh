@@ -14,29 +14,74 @@ mkdir -p "$icons"
 work=$(mktemp -d /tmp/lsm-install.XXXXXX)
 marker="$work/.marker"; touch "$marker"; sleep 1
 mounts=()
-cleanup() { for m in $mounts; do hdiutil detach "$m" -force -quiet 2>/dev/null; done; rm -rf "$work"; }
+staged=()
+active_backup=""
+active_dst=""
+cleanup() {
+    if [[ -n "$active_backup" && -n "$active_dst" && ! -e "$active_dst" && ! -L "$active_dst" ]]; then
+        sudo mv "$active_backup" "$active_dst" 2>/dev/null || true
+    fi
+    active_backup=""; active_dst=""
+    for m in $mounts; do hdiutil detach "$m" -force -quiet 2>/dev/null; done
+    for s in $staged; do
+        if [[ -e "$s" || -L "$s" ]]; then sudo rm -rf "$s" 2>/dev/null; fi
+    done
+    rm -rf "$work"
+}
 trap cleanup EXIT
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 stage() { echo "STAGE $*" >&2; }
 fail() { echo "ERROR $*" >&2; exit 1; }
 
 typeset -a installed
 
 install_app() {             # copy an .app bundle into /Applications
-    local src="$1" dst="/Applications/${1:t}"
+    local src="$1" name="${1:t}" dst="/Applications/${1:t}"
     [[ "${src:A}" == "${dst:A}" ]] && return 0
     stage "Installing ${1:t:r}"
-    sudo rm -rf "$dst"
-    sudo ditto "$src" "$dst" || fail "couldn't copy ${1:t}"
-    sudo xattr -dr com.apple.quarantine "$dst" 2>/dev/null
+    # Copy into a sibling staging path first so a failed copy (corrupt archive, full disk)
+    # leaves any previously installed version intact.
+    local tmp="/Applications/.${name}.lsm-stage.$$.${RANDOM}"
+    staged+=("$tmp")
+    sudo rm -rf "$tmp"
+    sudo ditto "$src" "$tmp" || fail "couldn't copy $name"
+    sudo xattr -dr com.apple.quarantine "$tmp" 2>/dev/null
+    local backup=""
+    if [[ -e "$dst" || -L "$dst" ]]; then
+        backup="/Applications/.${name}.lsm-prev.$$.${RANDOM}"
+        sudo rm -rf "$backup"
+        sudo mv "$dst" "$backup" || fail "couldn't replace $name"
+        active_backup="$backup"
+        active_dst="$dst"
+    fi
+    if ! sudo mv "$tmp" "$dst"; then
+        if [[ -n "$backup" ]]; then
+            if sudo mv "$backup" "$dst"; then
+                active_backup=""; active_dst=""
+            else
+                active_backup=""; active_dst=""
+                fail "couldn't move $name into /Applications (previous version kept at $backup)"
+            fi
+        fi
+        fail "couldn't move $name into /Applications"
+    fi
+    active_backup=""; active_dst=""
+    [[ -n "$backup" ]] && sudo rm -rf "$backup"
     installed+=("$dst")
 }
 
 install_pkg() {             # run Apple's installer on a package
     stage "Running installer for ${1:t:r}"
     sudo installer -pkg "$1" -target / >&2 || fail "the package installer failed for ${1:t}"
-    # Apps the package created or replaced.
+    # Apps the package created or replaced (in-place upgrades may update Contents/Info.plist
+    # without changing the outer .app directory's ctime).
     for a in /Applications/*.app /Applications/*/*.app; do
-        [[ -n $(find "$a" -maxdepth 0 -cnewer "$marker" 2>/dev/null) ]] && installed+=("$a")
+        if [[ -n $(find "$a" -maxdepth 0 -cnewer "$marker" 2>/dev/null) ]] ||
+           [[ -f "$a/Contents/Info.plist" && -n $(find "$a/Contents/Info.plist" -maxdepth 0 -cnewer "$marker" 2>/dev/null) ]]; then
+            installed+=("$a")
+        fi
     done
 }
 
@@ -109,13 +154,22 @@ for a in ${(u)installed}; do
     [[ -z "$name" ]] && name=$(/usr/libexec/PlistBuddy -c "Print :CFBundleName" "$plist" 2>/dev/null)
     [[ -z "$name" ]] && name="${a:t:r}"
     ver=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$plist" 2>/dev/null)
-    [[ -z "$id" ]] && continue
+    if [[ -z "$id" || ! "$id" =~ '^[A-Za-z0-9][A-Za-z0-9._-]*$' ]]; then
+        echo "ERROR skipping ${a:t}: missing or invalid CFBundleIdentifier '$id'" >&2
+        continue
+    fi
+    name="${name//$'\t'/ }"; name="${name//$'\r'/ }"; name="${name//$'\n'/ }"
+    ver="${ver//$'\t'/ }"; ver="${ver//$'\r'/ }"; ver="${ver//$'\n'/ }"
     png="$icons/$id.png"
     # The icon exactly as Finder shows it (works for .icns and asset-catalog icons).
+    # Resolve symlinks first so cryptex-linked apps (e.g. Safari) don't draw an alias arrow.
     osascript -l JavaScript - "$a" "$png" >/dev/null 2>&1 <<'JXA'
 ObjC.import('AppKit');
+function str(v) { return (v && !v.isNil()) ? ObjC.unwrap(v) : ''; }
 function run(argv) {
-  var img = $.NSWorkspace.sharedWorkspace.iconForFile(argv[0]);
+  var real = str($.NSURL.fileURLWithPath(argv[0]).URLByResolvingSymlinksInPath.path) || argv[0];
+  var img = $.NSWorkspace.sharedWorkspace.iconForFile(real);
+  if (!img || img.isNil()) return;
   img.setSize($.NSMakeSize(256, 256));
   var rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
     null, 256, 256, 8, 4, true, false, "NSCalibratedRGBColorSpace", 0, 0);
@@ -126,5 +180,5 @@ function run(argv) {
   rep.representationUsingTypeProperties(4, $()).writeToFileAtomically(argv[1], true);
 }
 JXA
-    printf 'APP %s\t%s\t%s\t%s\t%s\n' "$id" "$name" "$ver" "$a" "$png"
+    printf 'APP %s\t%s\t%s\t%s\t%s\n' "$id" "$name" "$ver" "${a//$'\t'/ }" "$png"
 done
