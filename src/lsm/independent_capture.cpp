@@ -214,7 +214,8 @@ int install_capture_helper(int port) {
         command = ssh;
         auto identity = env("CAPTURE_SIGN_IDENTITY");
         command.push_back("cd " + sh_quote(temp + "/capture") + " && /bin/sh ./install.sh " + sh_quote(identity));
-        result = run(command, nullptr, 240000, [](const std::string& line) { log_line("capture", line); });
+        // A cold swiftc -O build warming the Swift SDK module cache on virtualized CPUs can exceed 4 min.
+        result = run(command, nullptr, 600000, [](const std::string& line) { log_line("capture", line); });
     }
     command = ssh;
     command.push_back("rm -rf -- " + sh_quote(temp));
