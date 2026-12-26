@@ -10,6 +10,25 @@
 
 namespace lsm::lnx {
 
+// Evaluates step_wait_first_boot() completion: either the disk stays quiet for 4 min after
+// restart while a non-Terminal UI is visible, or that non-Terminal UI stays visible continuously
+// for 4 min (macOS Tahoe Setup Assistant keeps writing >64 MiB every ~90 s in the background).
+struct FirstBootTracker {
+    static constexpr uint64_t kMinGrowthBytes = 6ull * 1024 * 1024 * 1024;
+    static constexpr uint64_t kQuietDeltaBytes = 64ull * 1024 * 1024;
+    static constexpr int64_t kSettleMs = 240000;
+
+    uint64_t start_bytes = 0;
+    uint64_t last_bytes = 0;
+    uint64_t min_growth = 0;
+    int64_t quiet_since_ms = 0;
+    int64_t ui_since_ms = 0;
+    bool restarted = false;
+
+    FirstBootTracker(uint64_t initial_bytes, int64_t start_ms, bool resumed);
+    bool update(uint64_t now_bytes, int64_t now_ms, double lit, uint64_t ui_sig, bool terminal_vis);
+};
+
 class Provisioner {
 public:
     explicit Provisioner(std::string vm, int ssh_port);
